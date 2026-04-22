@@ -480,9 +480,10 @@ entry_point(CmdLine *cmd_line)
   {
     if(cmd_line_has_flag(cmd_line, str8_lit("cli")))
     {
-      exec_mode = ExecMode_CLI;
+      g_cli_mode = 1;
+      // NOTE(cli): fall through to Normal mode, g_cli_mode controls skipping GUI parts
     }
-    else if(cmd_line_has_flag(cmd_line, str8_lit("ipc")))
+    if(cmd_line_has_flag(cmd_line, str8_lit("ipc")))
     {
       exec_mode = ExecMode_IPCSender;
     }
@@ -515,6 +516,8 @@ entry_point(CmdLine *cmd_line)
     {
       //- rjf: windows -> turn off output handles, as we need to control those for target processes
 #if OS_WINDOWS
+      if(!g_cli_mode)
+      {
       HANDLE output_handles[3] =
       {
         GetStdHandle(STD_INPUT_HANDLE),
@@ -547,6 +550,7 @@ entry_point(CmdLine *cmd_line)
       SetStdHandle(STD_INPUT_HANDLE, 0);
       SetStdHandle(STD_OUTPUT_HANDLE, 0);
       SetStdHandle(STD_ERROR_HANDLE, 0);
+      }
 #endif
       
       //- rjf: manual layer initialization
@@ -704,163 +708,6 @@ entry_point(CmdLine *cmd_line)
         }
       }
       
-    }break;
-    
-    //- rjf: CLI headless execution (no GUI)
-    case ExecMode_CLI:
-    {
-      g_cli_mode = 1;
-      
-      //- rjf: attach to parent console for output (GUI subsystem workaround)
-#if OS_WINDOWS
-      HANDLE cli_stdout = INVALID_HANDLE_VALUE;
-      {
-        AttachConsole(ATTACH_PARENT_PROCESS);
-        cli_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-      }
-#define cli_printf(fmt, ...) do { \
-  char _buf[1024]; \
-  int _len = snprintf(_buf, sizeof(_buf), fmt, ##__VA_ARGS__); \
-  if(_len > 0 && cli_stdout != INVALID_HANDLE_VALUE) { \
-    DWORD _written; WriteFile(cli_stdout, _buf, (DWORD)_len, &_written, 0); \
-  } \
-} while(0)
-#endif
-      
-      //- rjf: full layer initialization (same as Normal mode, so rd_cmd works)
-      {
-        dmn_init();
-        ctrl_init();
-        os_gfx_init();
-        fp_init();
-        r_init(cmd_line);
-        fnt_init();
-        d_init();
-        rd_init(cmd_line);
-        ctrl_set_wakeup_hook(wakeup_hook_ctrl);
-      }
-      
-      //- rjf: print PID so external tools know where to send IPC
-      {
-        U32 instance_pid = os_get_process_info()->pid;
-        cli_printf("[raddbg-cli] pid: %u\n", instance_pid);
-        cli_printf("[raddbg-cli] send commands via: raddbg --ipc --pid:%u <command>\n", instance_pid);
-      }
-      
-      //- rjf: set up IPC shared memory (same as Normal mode)
-      {
-        Temp scratch = scratch_begin(0, 0);
-        U32 instance_pid = os_get_process_info()->pid;
-        
-        String8 ipc_sender2main_shared_memory_name = push_str8f(scratch.arena, "_raddbg_ipc_sender2main_shared_memory_%i_", instance_pid);
-        String8 ipc_sender2main_signal_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_sender2main_signal_semaphore_%i_", instance_pid);
-        String8 ipc_sender2main_lock_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_sender2main_lock_semaphore_%i_", instance_pid);
-        OS_Handle ipc_sender2main_shared_memory = os_shared_memory_alloc(IPC_SHARED_MEMORY_BUFFER_SIZE, ipc_sender2main_shared_memory_name);
-        ipc_sender2main_shared_memory_base = (U8 *)os_shared_memory_view_open(ipc_sender2main_shared_memory, r1u64(0, IPC_SHARED_MEMORY_BUFFER_SIZE));
-        ipc_sender2main_signal_semaphore = semaphore_alloc(0, 1, ipc_sender2main_signal_semaphore_name);
-        ipc_sender2main_lock_semaphore = semaphore_alloc(1, 1, ipc_sender2main_lock_semaphore_name);
-        
-        String8 ipc_main2sender_shared_memory_name = push_str8f(scratch.arena, "_raddbg_ipc_main2sender_shared_memory_%i_", instance_pid);
-        String8 ipc_main2sender_signal_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_main2sender_signal_semaphore_%i_", instance_pid);
-        String8 ipc_main2sender_lock_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_main2sender_lock_semaphore_%i_", instance_pid);
-        OS_Handle ipc_main2sender_shared_memory = os_shared_memory_alloc(IPC_SHARED_MEMORY_BUFFER_SIZE, ipc_main2sender_shared_memory_name);
-        ipc_main2sender_shared_memory_base = (U8 *)os_shared_memory_view_open(ipc_main2sender_shared_memory, r1u64(0, IPC_SHARED_MEMORY_BUFFER_SIZE));
-        ipc_main2sender_signal_semaphore = semaphore_alloc(0, 1, ipc_main2sender_signal_semaphore_name);
-        ipc_main2sender_lock_semaphore = semaphore_alloc(1, 1, ipc_main2sender_lock_semaphore_name);
-        
-        ipc_s2m_ring_mutex = mutex_alloc();
-        ipc_s2m_ring_cv = cond_var_alloc();
-        IPCInfo *ipc_info = (IPCInfo *)ipc_sender2main_shared_memory_base;
-        if(ipc_sender2main_shared_memory_base != 0)
-        {
-          MemoryZeroStruct(ipc_info);
-          thread_launch(ipc_signaler_thread__entry_point, 0);
-        }
-        
-        scratch_end(scratch);
-      }
-      
-      //- rjf: headless main loop - process IPC commands through rd_cmd + rd_frame
-      {
-        cli_printf("[raddbg-cli] running. press Ctrl+C to exit.\n");
-        for(B32 quit = 0; !quit;)
-        {
-          //- rjf: consume IPC messages, dispatch as rd commands (same as Normal mode)
-          B32 ipc_command_frame = 0;
-          {
-            Temp ipc_scratch = scratch_begin(0, 0);
-            B32 consumed = 0;
-            String8 msg = {0};
-            MutexScope(ipc_s2m_ring_mutex)
-            {
-              U64 unconsumed_size = ipc_s2m_ring_write_pos - ipc_s2m_ring_read_pos;
-              if(unconsumed_size >= sizeof(U64))
-              {
-                consumed = 1;
-                ipc_command_frame = 1;
-                ipc_s2m_ring_read_pos += ring_read_struct(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, &msg.size);
-                msg.size = Min(msg.size, unconsumed_size);
-                msg.str = push_array(ipc_scratch.arena, U8, msg.size);
-                ipc_s2m_ring_read_pos += ring_read(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, msg.str, msg.size);
-              }
-            }
-            if(consumed)
-            {
-              cond_var_broadcast(ipc_s2m_ring_cv);
-            }
-            if(msg.size != 0)
-            {
-              cli_printf("[raddbg-cli] ipc_recv: \"%.*s\"\n", (int)msg.size, msg.str);
-              
-              //- rjf: dispatch IPC command through rd_cmd (same path as Normal mode)
-              RD_RegsScope()
-              {
-                rd_cmd(RD_CmdKind_RunExternalDriverTextCommand, .string = msg);
-              }
-            }
-            scratch_end(ipc_scratch);
-          }
-          
-          //- rjf: run one frame of the engine (processes commands, ticks ctrl/d layers)
-          rd_frame();
-          
-          //- rjf: gather command outputs & write them back via IPC + print to stdout
-          if(ipc_command_frame)
-          {
-            Temp out_scratch = scratch_begin(0, 0);
-            if(ipc_main2sender_shared_memory_base != 0 &&
-               os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
-            {
-              IPCInfo *ipc_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
-              U8 *buffer = (U8 *)(ipc_info+1);
-              U64 buffer_max = IPC_SHARED_MEMORY_BUFFER_SIZE - sizeof(IPCInfo);
-              StringJoin join = {str8_lit(""), str8_lit("\0"), str8_lit("")};
-              String8 output_msg = str8_list_join(out_scratch.arena, &rd_state->cmd_outputs, &join);
-              ipc_info->msg_size = Min(buffer_max, output_msg.size);
-              MemoryCopy(buffer, output_msg.str, ipc_info->msg_size);
-              os_semaphore_drop(ipc_main2sender_signal_semaphore);
-              os_semaphore_drop(ipc_main2sender_lock_semaphore);
-              
-              // also print output to CLI stdout
-              if(output_msg.size > 0)
-              {
-                cli_printf("[raddbg-cli] output: \"%.*s\"\n", (int)output_msg.size, output_msg.str);
-              }
-            }
-            scratch_end(out_scratch);
-          }
-          
-          //- rjf: auto run (same as Normal mode)
-          if(auto_run)
-          {
-            auto_run = 0;
-            rd_cmd(RD_CmdKind_Run);
-          }
-          
-          //- rjf: sleep briefly to avoid busy-waiting (no gfx event loop)
-          os_sleep_milliseconds(16);
-        }
-      }
     }break;
     
     //- rjf: inter-process communication message sender
