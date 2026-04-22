@@ -754,7 +754,7 @@ entry_point(CmdLine *cmd_line)
           // memory; the log file captures all diagnostic output.
         }
         {
-          char log_path[256];
+          char log_path[512];
           if(cmd_line_has_argument(cmd_line, str8_lit("log")))
           {
             String8 user_log_path = cmd_line_string(cmd_line, str8_lit("log"));
@@ -762,7 +762,14 @@ entry_point(CmdLine *cmd_line)
           }
           else
           {
-            snprintf(log_path, sizeof(log_path), "raddbg_cli_%u.log", (U32)GetCurrentProcessId());
+            CreateDirectoryA("log", NULL);
+            SYSTEMTIME st;
+            GetLocalTime(&st);
+            snprintf(log_path, sizeof(log_path),
+                     "log\\raddbg_cli_%u_%04u%02u%02u_%02u%02u%02u.log",
+                     (U32)GetCurrentProcessId(),
+                     st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond);
           }
           cli_log_file = CreateFileA(log_path,
                                      GENERIC_WRITE, FILE_SHARE_READ,

@@ -4,6 +4,7 @@
 .vs
 tags
 raddbg_cli_*.log
+/log/
 test/hello_debug/*.exe
 test/hello_debug/*.ilk
 test/hello_debug/*.obj
