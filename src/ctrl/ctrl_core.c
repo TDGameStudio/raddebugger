@@ -3708,9 +3708,37 @@ ctrl_thread__append_resolved_module_user_bp_traps(Arena *arena, CTRL_EvalScope *
       {
         String8 expr = bp->string;
         E_Value value = e_value_from_string(expr);
-        if(value.u64 != 0 || bp->flags != 0)
+        U64 resolved_vaddr = value.u64;
+        
+        // rjf: if async eval failed, try direct RDI procedure lookup as fallback
+        if(resolved_vaddr == 0 && rdi != 0)
         {
-          DMN_Trap trap = {process.dmn_handle, value.u64, (U64)bp};
+          RDI_NameMap *mapptr = rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_Procedures);
+          if(mapptr != 0)
+          {
+            RDI_ParsedNameMap map = {0};
+            rdi_parsed_from_name_map(rdi, mapptr, &map);
+            RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &map, expr.str, expr.size);
+            if(node != 0)
+            {
+              U32 id_count = 0;
+              U32 *ids = rdi_matches_from_map_node(rdi, node, &id_count);
+              if(id_count > 0)
+              {
+                RDI_Symbol *procedure = rdi_element_from_name_idx(rdi, Procedures, ids[0]);
+                U64 voff = rdi_first_voff_from_procedure(rdi, procedure);
+                if(voff != 0)
+                {
+                  resolved_vaddr = voff + base_vaddr;
+                }
+              }
+            }
+          }
+        }
+        
+        if(resolved_vaddr != 0 || bp->flags != 0)
+        {
+          DMN_Trap trap = {process.dmn_handle, resolved_vaddr, (U64)bp};
           trap.flags = ctrl_dmn_trap_flags_from_user_breakpoint_flags(bp->flags);
           trap.size = bp->size;
           dmn_trap_chunk_list_push(arena, traps_out, 256, &trap);
@@ -5631,6 +5659,7 @@ ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, CTRL_Msg *msg)
           {
             DMN_TrapChunkList new_traps = {0};
             ctrl_thread__append_resolved_module_user_bp_traps(scratch.arena, eval_scope, ctrl_handle_make(CTRL_MachineID_Local, event->process), ctrl_handle_make(CTRL_MachineID_Local, event->module), &msg->user_bps, &new_traps);
+            ctrl_thread__append_resolved_process_user_bp_traps(scratch.arena, eval_scope, ctrl_handle_make(CTRL_MachineID_Local, event->process), &msg->user_bps, &new_traps);
             log_infof("step_rule: load_module -> resolve traps\n");
             log_infof("new_traps:\n{\n");
             for(DMN_TrapChunkNode *n = new_traps.first; n != 0; n = n->next)
