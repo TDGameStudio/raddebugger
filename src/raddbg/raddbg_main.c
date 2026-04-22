@@ -311,6 +311,7 @@
 
 //- rjf: CLI mode flag (when set, skip GUI rendering in rd_frame)
 global B32 g_cli_mode = 0;
+global volatile B32 g_cli_quit_requested = 0;
 
 //- rjf: [c]
 #include "base/base_inc.c"
@@ -405,6 +406,22 @@ global U64 ipc_s2m_ring_write_pos = 0;
 global U64 ipc_s2m_ring_read_pos = 0;
 global Mutex ipc_s2m_ring_mutex = {0};
 global CondVar ipc_s2m_ring_cv = {0};
+
+////////////////////////////////
+//~ rjf: CLI Ctrl+C Handler
+
+#if OS_WINDOWS
+internal BOOL WINAPI
+cli_ctrl_handler(DWORD ctrl_type)
+{
+  if(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT)
+  {
+    g_cli_quit_requested = 1;
+    return TRUE;
+  }
+  return FALSE;
+}
+#endif
 
 ////////////////////////////////
 //~ rjf: IPC Signaler Thread
@@ -619,7 +636,8 @@ entry_point(CmdLine *cmd_line)
                 consumed = 1;
                 ipc_command_frame = 1;
                 ipc_s2m_ring_read_pos += ring_read_struct(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, &msg.size);
-                msg.size = Min(msg.size, unconsumed_size);
+                U64 payload_max = unconsumed_size - sizeof(U64);
+                msg.size = Min(msg.size, payload_max);
                 msg.str = push_array(scratch.arena, U8, msg.size);
                 ipc_s2m_ring_read_pos += ring_read(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, msg.str, msg.size);
               }
@@ -714,6 +732,11 @@ entry_point(CmdLine *cmd_line)
     {
       g_cli_mode = 1;
       
+      //- rjf: register Ctrl+C handler for graceful shutdown
+#if OS_WINDOWS
+      SetConsoleCtrlHandler(cli_ctrl_handler, TRUE);
+#endif
+      
       //- rjf: set up output for CLI mode
       //  GUI subsystem apps on Windows have no stdout by default.
       //  Strategy: try console first, always write to log file as well.
@@ -724,14 +747,27 @@ entry_point(CmdLine *cmd_line)
         cli_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
         if(cli_stdout == NULL || cli_stdout == INVALID_HANDLE_VALUE)
         {
-          if(AttachConsole(ATTACH_PARENT_PROCESS))
-          {
-            cli_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-          }
+          // GUI subsystem apps have no console by default.
+          // We intentionally do NOT call AttachConsole/AllocConsole here
+          // because console close events force-terminate the process after
+          // ~5 seconds on Windows. CLI mode communicates via IPC shared
+          // memory; the log file captures all diagnostic output.
         }
-        cli_log_file = CreateFileA("raddbg_cli.log",
-                                   GENERIC_WRITE, FILE_SHARE_READ,
-                                   NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        {
+          char log_path[256];
+          if(cmd_line_has_argument(cmd_line, str8_lit("log")))
+          {
+            String8 user_log_path = cmd_line_string(cmd_line, str8_lit("log"));
+            snprintf(log_path, sizeof(log_path), "%.*s", (int)user_log_path.size, user_log_path.str);
+          }
+          else
+          {
+            snprintf(log_path, sizeof(log_path), "raddbg_cli_%u.log", (U32)GetCurrentProcessId());
+          }
+          cli_log_file = CreateFileA(log_path,
+                                     GENERIC_WRITE, FILE_SHARE_READ,
+                                     NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        }
       }
 #define cli_printf(fmt, ...) do { \
   char _buf[4096]; \
@@ -747,9 +783,17 @@ entry_point(CmdLine *cmd_line)
     } \
   } \
 } while(0)
+#else
+#define cli_printf(fmt, ...) do { \
+  fprintf(stdout, fmt, ##__VA_ARGS__); \
+  fflush(stdout); \
+} while(0)
 #endif
       
-      //- rjf: full layer initialization (required for rd_frame / eval context)
+      //- rjf: full layer initialization
+      //  NOTE: os_gfx/fp/r/fnt are still needed because rd_init and rd_frame
+      //  have indirect dependencies on UI key hashing and eval visualization
+      //  infrastructure. Future work: decouple these for true headless mode.
       {
         dmn_init();
         ctrl_init();
@@ -804,7 +848,7 @@ entry_point(CmdLine *cmd_line)
       
       //- rjf: headless main loop
       {
-        cli_printf("[raddbg-cli] ready. commands: eval, list_locals, bt, list_threads, status, + all built-in commands\n");
+        cli_printf("[raddbg-cli] ready. type 'help' for command list.\n");
         for(B32 quit = 0; !quit;)
         {
           //- rjf: consume IPC messages, dispatch as commands (no window context needed)
@@ -821,7 +865,8 @@ entry_point(CmdLine *cmd_line)
                 consumed = 1;
                 ipc_command_frame = 1;
                 ipc_s2m_ring_read_pos += ring_read_struct(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, &msg.size);
-                msg.size = Min(msg.size, unconsumed_size);
+                U64 payload_max = unconsumed_size - sizeof(U64);
+                msg.size = Min(msg.size, payload_max);
                 msg.str = push_array(ipc_scratch.arena, U8, msg.size);
                 ipc_s2m_ring_read_pos += ring_read(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, msg.str, msg.size);
               }
@@ -843,6 +888,14 @@ entry_point(CmdLine *cmd_line)
             scratch_end(ipc_scratch);
           }
           
+          //- rjf: handle Ctrl+C graceful shutdown
+          if(g_cli_quit_requested)
+          {
+            g_cli_quit_requested = 0;
+            cli_printf("[raddbg-cli] shutting down (Ctrl+C)...\n");
+            rd_cmd(RD_CmdKind_Exit, .force_confirm = 1);
+          }
+          
           //- rjf: run engine frame (eval context built here, commands processed here)
           quit = update();
           
@@ -850,51 +903,85 @@ entry_point(CmdLine *cmd_line)
           if(auto_run)
           {
             auto_run = 0;
-            rd_cmd(RD_CmdKind_Run);
+            RD_RegsScope() { rd_regs()->non_graphical = 1; rd_cmd(RD_CmdKind_Run); }
           }
           if(auto_step)
           {
             auto_step = 0;
-            rd_cmd(RD_CmdKind_StepInto);
+            RD_RegsScope() { rd_regs()->non_graphical = 1; rd_cmd(RD_CmdKind_StepInto); }
           }
           if(jit_attach)
           {
             jit_attach = 0;
-            rd_cmd(RD_CmdKind_Attach, .pid = jit_pid);
+            RD_RegsScope() { rd_regs()->non_graphical = 1; rd_cmd(RD_CmdKind_Attach, .pid = jit_pid); }
           }
           
           //- rjf: gather command outputs → IPC shared memory + CLI stdout
-          if(ipc_command_frame)
+          //  Write IPC response when a command was received this frame.
+          //  Also push async event outputs (e.g. breakpoint hit) even without a command.
           {
-            Temp out_scratch = scratch_begin(0, 0);
-            if(ipc_main2sender_shared_memory_base != 0 &&
-               os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
+            B32 has_outputs = (rd_state->cmd_outputs.node_count > 0);
+            if(ipc_command_frame && has_outputs)
             {
-              IPCInfo *ipc_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
-              U8 *buffer = (U8 *)(ipc_info+1);
-              U64 buffer_max = IPC_SHARED_MEMORY_BUFFER_SIZE - sizeof(IPCInfo);
-              StringJoin join = {str8_lit(""), str8_lit("\0"), str8_lit("")};
-              String8 output_msg = str8_list_join(out_scratch.arena, &rd_state->cmd_outputs, &join);
-              ipc_info->msg_size = Min(buffer_max, output_msg.size);
-              MemoryCopy(buffer, output_msg.str, ipc_info->msg_size);
-              os_semaphore_drop(ipc_main2sender_signal_semaphore);
-              os_semaphore_drop(ipc_main2sender_lock_semaphore);
-              
-              if(output_msg.size > 0)
+              Temp out_scratch = scratch_begin(0, 0);
+              if(ipc_main2sender_shared_memory_base != 0 &&
+                 os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
               {
-                for(String8Node *n = rd_state->cmd_outputs.first; n != 0; n = n->next)
+                IPCInfo *ipc_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
+                U8 *buffer = (U8 *)(ipc_info+1);
+                U64 buffer_max = IPC_SHARED_MEMORY_BUFFER_SIZE - sizeof(IPCInfo);
+                StringJoin join = {str8_lit(""), str8_lit("\0"), str8_lit("")};
+                String8 output_msg = str8_list_join(out_scratch.arena, &rd_state->cmd_outputs, &join);
+                B32 truncated = (output_msg.size > buffer_max);
+                ipc_info->msg_size = Min(buffer_max, output_msg.size);
+                MemoryCopy(buffer, output_msg.str, ipc_info->msg_size);
+                if(truncated)
                 {
-                  cli_printf("[raddbg-cli] %.*s\n", (int)n->string.size, n->string.str);
+                  String8 marker = str8_lit("\0[truncated]");
+                  U64 marker_off = (buffer_max > marker.size) ? (buffer_max - marker.size) : 0;
+                  MemoryCopy(buffer + marker_off, marker.str, marker.size);
+                  ipc_info->msg_size = buffer_max;
                 }
+                os_semaphore_drop(ipc_main2sender_signal_semaphore);
+                os_semaphore_drop(ipc_main2sender_lock_semaphore);
+              }
+              scratch_end(out_scratch);
+            }
+            else if(ipc_command_frame && !has_outputs)
+            {
+              if(ipc_main2sender_shared_memory_base != 0 &&
+                 os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
+              {
+                IPCInfo *ipc_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
+                ipc_info->msg_size = 0;
+                os_semaphore_drop(ipc_main2sender_signal_semaphore);
+                os_semaphore_drop(ipc_main2sender_lock_semaphore);
               }
             }
-            scratch_end(out_scratch);
+            if(has_outputs)
+            {
+              for(String8Node *n = rd_state->cmd_outputs.first; n != 0; n = n->next)
+              {
+                cli_printf("[raddbg-cli] %.*s\n", (int)n->string.size, n->string.str);
+              }
+            }
           }
           
           //- rjf: sleep to avoid busy-waiting (no gfx event loop to pace us)
           os_sleep_milliseconds(16);
         }
+        
       }
+      
+      //- rjf: cleanup
+      cli_printf("[raddbg-cli] exiting.\n");
+#if OS_WINDOWS
+      if(cli_log_file != INVALID_HANDLE_VALUE)
+      {
+        FlushFileBuffers(cli_log_file);
+        CloseHandle(cli_log_file);
+      }
+#endif
     }break;
     
     //- rjf: inter-process communication message sender
@@ -949,11 +1036,11 @@ entry_point(CmdLine *cmd_line)
       ipc_main2sender_signal_semaphore = os_semaphore_alloc(0, 1, ipc_main2sender_signal_semaphore_name);
       ipc_main2sender_lock_semaphore = os_semaphore_alloc(1, 1, ipc_main2sender_lock_semaphore_name);
       
-      //- rjf: got resources -> write message
+      //- rjf: got resources -> write message (10s timeout to avoid hanging if target crashed)
       B32 wrote_message = 0;
       if(dst_pid != 0 &&
          ipc_sender2main_shared_memory_base != 0 &&
-         os_semaphore_take(ipc_sender2main_lock_semaphore, max_U64))
+         os_semaphore_take(ipc_sender2main_lock_semaphore, os_now_microseconds()+10000000))
       {
         wrote_message = 1;
         IPCInfo *ipc_info = (IPCInfo *)ipc_sender2main_shared_memory_base;
