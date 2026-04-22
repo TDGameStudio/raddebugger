@@ -3,3 +3,9 @@
 *~
 .vs
 tags
+raddbg_cli_*.log
+test/hello_debug/*.exe
+test/hello_debug/*.ilk
+test/hello_debug/*.obj
+test/hello_debug/*.pdb
+test/hello_debug/vc*.pdb
