@@ -9873,7 +9873,13 @@ rd_regs_fill_slot_from_string(RD_RegSlot slot, String8 query_expr, String8 strin
         rd_regs()->cfg = id;
         good = 1;
       }
-      if(!good && query_expr.size != 0)
+      if(!good && str8_match(str8_prefix(string, 2), str8_lit("0x"), StringMatchFlag_CaseInsensitive))
+      {
+        String8 numeric_part = str8_skip(string, 2);
+        CFG_ID id = u64_from_str8(numeric_part, 16);
+        if(id != 0) { rd_regs()->cfg = id; good = 1; }
+      }
+      if(!good && query_expr.size != 0 && !g_cli_mode)
       {
         Temp scratch = scratch_begin(0, 0);
         CFG_Node *immediate = rd_immediate_cfg_from_keyf("###regs_fill_slot_view");
@@ -10735,7 +10741,7 @@ rd_frame(void)
   //- rjf: get events from the OS
   //
   OS_EventList events = {0};
-  if(rd_state->frame_depth == 1)
+  if(rd_state->frame_depth == 1 && !g_cli_mode)
   {
     events = os_get_events(scratch.arena, rd_state->num_frames_requested == 0 && !DEV_always_refresh);
   }
@@ -12256,34 +12262,231 @@ rd_frame(void)
             String8List msg_parts = str8_split(scratch.arena, msg, (U8 *)" ", 1, 0);
             CmdLine msg_cmd_line = cmd_line_from_string_list(scratch.arena, msg_parts);
             String8 cmd_kind_name = str8_list_first(&msg_cmd_line.inputs);
-            RD_CmdKindInfo *cmd_kind_info = rd_cmd_kind_info_from_string(cmd_kind_name);
-            if(cmd_kind_info != &rd_nil_cmd_kind_info) RD_RegsScope()
+            
+            //- rjf: CLI query commands (work via IPC in any mode)
+            B32 handled_cli_query = 0;
+            
+            // eval <expr> — evaluate expression at current thread/frame
+            if(str8_match(cmd_kind_name, str8_lit("eval"), StringMatchFlag_CaseInsensitive))
             {
-              for EachNonZeroEnumVal(RD_RegSlot, s)
-              {
-                String8 reg_slot_name = rd_reg_slot_code_name_table[s];
-                String8 value = cmd_line_string(&msg_cmd_line, reg_slot_name);
-                if(value.size != 0)
-                {
-                  rd_regs_fill_slot_from_string(s, cmd_kind_info->query.expr, value);
-                }
-              }
-              String8 primary_args_string = {0};
+              handled_cli_query = 1;
+              String8 expr_str = {0};
               if(msg_cmd_line.inputs.first != 0)
               {
-                String8List primary_args_strings = {0};
+                String8List args = {0};
                 for(String8Node *n = msg_cmd_line.inputs.first->next; n != 0; n = n->next)
                 {
-                  str8_list_push(scratch.arena, &primary_args_strings, n->string);
+                  str8_list_push(scratch.arena, &args, n->string);
                 }
-                primary_args_string = str8_list_join(scratch.arena, &primary_args_strings, &(StringJoin){.sep = str8_lit(" ")});
+                expr_str = str8_list_join(scratch.arena, &args, &(StringJoin){.sep = str8_lit(" ")});
               }
-              rd_regs_fill_slot_from_string(cmd_kind_info->query.slot, cmd_kind_info->query.expr, primary_args_string);
-              rd_push_cmd(cmd_kind_name, rd_regs());
+              if(expr_str.size == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: eval <expression>");
+              }
+              else
+              {
+                E_Eval eval = e_eval_from_string(expr_str);
+                if(eval.msgs.max_kind >= E_MsgKind_MalformedInput)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: could not evaluate \"%S\"", expr_str);
+                }
+                else
+                {
+                  EV_StringParams p = {0};
+                  p.radix = 10;
+                  p.limit_strings = 1;
+                  p.limit_strings_size = 256;
+                  EV_StringIter *it = ev_string_iter_begin(scratch.arena, eval, &p);
+                  String8List val_parts = {0};
+                  U64 total = 0;
+                  for(String8 s = {0}; ev_string_iter_next(scratch.arena, it, &s);)
+                  {
+                    str8_list_push(scratch.arena, &val_parts, s);
+                    total += s.size;
+                    if(total > 1024) { str8_list_push(scratch.arena, &val_parts, str8_lit("...")); break; }
+                  }
+                  String8 val = str8_list_join(rd_state->cmd_output_arena, &val_parts, 0);
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "%S = %S", expr_str, val);
+                }
+              }
             }
-            else
+            
+            // list_locals — list all local variables at current frame
+            else if(str8_match(cmd_kind_name, str8_lit("list_locals"), StringMatchFlag_CaseInsensitive))
             {
-              log_user_errorf("`%S` is not a command.", cmd_kind_name);
+              handled_cli_query = 1;
+              E_String2NumMapNodeArray nodes = e_string2num_map_node_array_from_map(scratch.arena, e_ir_ctx->locals_map);
+              e_string2num_map_node_array_sort__in_place(&nodes);
+              if(nodes.count == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no locals - is the target stopped?)");
+              }
+              for(U64 idx = 0; idx < nodes.count; idx += 1)
+              {
+                String8 name = nodes.v[idx]->string;
+                E_Eval eval = e_eval_from_string(name);
+                EV_StringParams p = {0};
+                p.radix = 10;
+                p.limit_strings = 1;
+                p.limit_strings_size = 128;
+                String8 val = ev_string_from_simple_typed_eval(scratch.arena, &p, e_value_eval_from_eval(eval));
+                if(val.size == 0)
+                {
+                  val = str8_lit("<unavailable>");
+                }
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "%S = %S", name, val);
+              }
+            }
+            
+            // backtrace / bt — show call stack for current thread
+            else if(str8_match(cmd_kind_name, str8_lit("backtrace"), StringMatchFlag_CaseInsensitive) ||
+                    str8_match(cmd_kind_name, str8_lit("bt"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              CTRL_Entity *thread = ctrl_entity_from_handle(&d_state->ctrl_entity_store->ctx, rd_base_regs()->thread);
+              if(thread->kind == CTRL_EntityKind_Null)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no thread selected)");
+              }
+              else
+              {
+                Access *access = access_open();
+                CTRL_CallStack call_stack = ctrl_call_stack_from_thread(access, thread->handle, 1, os_now_microseconds()+50000);
+                CTRL_Entity *process = ctrl_entity_ancestor_from_kind(thread, CTRL_EntityKind_Process);
+                for(U64 i = 0; i < call_stack.frames_count; i += 1)
+                {
+                  CTRL_CallStackFrame *f = &call_stack.frames[i];
+                  U64 rip = regs_rip_from_arch_block(thread->arch, f->regs);
+                  CTRL_Entity *module = ctrl_module_from_process_vaddr(process, rip);
+                  U64 voff = ctrl_voff_from_vaddr(module, rip);
+                  DI_Key dbgi_key = ctrl_dbgi_key_from_module(module);
+                  String8 procedure_name = {0};
+                  String8 file_path = {0};
+                  U64 line_num = 0;
+                  {
+                    RDI_Parsed *rdi = di_rdi_from_key(access, dbgi_key, 0, 0);
+                    if(rdi != &rdi_parsed_nil)
+                    {
+                      RDI_Symbol *proc = rdi_procedure_from_voff(rdi, voff);
+                      procedure_name.str = rdi_string_from_idx(rdi, proc->name_string_idx, &procedure_name.size);
+                      RDI_Line rdi_line = rdi_line_from_voff(rdi, voff);
+                      line_num = rdi_line.line_num;
+                      RDI_SourceFile *src = rdi_source_file_from_line(rdi, &rdi_line);
+                      file_path.str = rdi_normal_path_from_source_file(rdi, src, &file_path.size);
+                    }
+                  }
+                  String8 mod_name = module->kind != CTRL_EntityKind_Null ? str8_skip_last_slash(module->string) : str8_lit("???");
+                  if(procedure_name.size != 0 && file_path.size != 0)
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "#%I64u 0x%I64x %S!%S [%S:%I64u]", i, rip, mod_name, procedure_name, file_path, line_num);
+                  }
+                  else if(procedure_name.size != 0)
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "#%I64u 0x%I64x %S!%S", i, rip, mod_name, procedure_name);
+                  }
+                  else
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "#%I64u 0x%I64x %S+0x%I64x", i, rip, mod_name, voff);
+                  }
+                }
+                access_close(access);
+              }
+            }
+            
+            // list_threads — list all threads
+            else if(str8_match(cmd_kind_name, str8_lit("list_threads"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              CTRL_EntityArray threads = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Thread);
+              CTRL_Handle selected = rd_base_regs()->thread;
+              if(threads.count == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no threads)");
+              }
+              for(U64 i = 0; i < threads.count; i += 1)
+              {
+                CTRL_Entity *t = threads.v[i];
+                B32 is_selected = ctrl_handle_match(t->handle, selected);
+                U64 tid = t->id;
+                String8 name = t->string;
+                if(name.size != 0)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                  "%s[%I64u] tid=%I64u \"%S\"", is_selected ? "* " : "  ", i, tid, name);
+                }
+                else
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                  "%s[%I64u] tid=%I64u", is_selected ? "* " : "  ", i, tid);
+                }
+              }
+            }
+            
+            // status — show current debugger status
+            else if(str8_match(cmd_kind_name, str8_lit("status"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              B32 running = d_ctrl_targets_running();
+              CTRL_Entity *thread = ctrl_entity_from_handle(&d_state->ctrl_entity_store->ctx, rd_base_regs()->thread);
+              CTRL_EntityArray processes = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Process);
+              CFG_NodePtrList target_cfgs = cfg_node_top_level_list_from_string(scratch.arena, str8_lit("target"));
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                              "processes: %I64u, running: %s, targets: %I64u", processes.count, running ? "yes" : "no", target_cfgs.count);
+              for(CFG_NodePtrNode *tn = target_cfgs.first; tn != 0; tn = tn->next)
+              {
+                D_Target t = rd_target_from_cfg(scratch.arena, tn->v);
+                B32 dis = rd_disabled_from_cfg(tn->v);
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "  target $%I64x: exe=\"%S\" %s", tn->v->id, t.exe, dis ? "(disabled)" : "(enabled)");
+              }
+              if(thread->kind != CTRL_EntityKind_Null && !running)
+              {
+                U64 rip = d_query_cached_rip_from_thread_unwind(thread, 0);
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "stopped at: tid=%I64u rip=0x%I64x", thread->id, rip);
+              }
+            }
+            
+            //- rjf: standard command dispatch (existing commands)
+            if(!handled_cli_query)
+            {
+              RD_CmdKindInfo *cmd_kind_info = rd_cmd_kind_info_from_string(cmd_kind_name);
+              if(cmd_kind_info != &rd_nil_cmd_kind_info) RD_RegsScope()
+              {
+                for EachNonZeroEnumVal(RD_RegSlot, s)
+                {
+                  String8 reg_slot_name = rd_reg_slot_code_name_table[s];
+                  String8 value = cmd_line_string(&msg_cmd_line, reg_slot_name);
+                  if(value.size != 0)
+                  {
+                    rd_regs_fill_slot_from_string(s, cmd_kind_info->query.expr, value);
+                  }
+                }
+                String8 primary_args_string = {0};
+                if(msg_cmd_line.inputs.first != 0)
+                {
+                  String8List primary_args_strings = {0};
+                  for(String8Node *n = msg_cmd_line.inputs.first->next; n != 0; n = n->next)
+                  {
+                    str8_list_push(scratch.arena, &primary_args_strings, n->string);
+                  }
+                  primary_args_string = str8_list_join(scratch.arena, &primary_args_strings, &(StringJoin){.sep = str8_lit(" ")});
+                }
+                if(primary_args_string.size != 0)
+                {
+                  rd_regs_fill_slot_from_string(cmd_kind_info->query.slot, cmd_kind_info->query.expr, primary_args_string);
+                }
+                rd_push_cmd(cmd_kind_name, rd_regs());
+              }
+              else
+              {
+                log_user_errorf("`%S` is not a command.", cmd_kind_name);
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: unknown command \"%S\"", cmd_kind_name);
+              }
             }
           }break;
           
