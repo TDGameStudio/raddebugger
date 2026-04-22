@@ -10940,6 +10940,7 @@ rd_frame(void)
       if(!take && event->kind == OS_EventKind_WindowClose && ws != 0)
       {
         take = 1;
+        
         rd_cmd(RD_CmdKind_Exit);
       }
       
@@ -12103,7 +12104,7 @@ rd_frame(void)
             }
             
             // rjf: run -> refocus pre-stop focused window
-            if(kind == RD_CmdKind_Run)
+            if(kind == RD_CmdKind_Run && !g_cli_mode)
             {
               os_focus_external_window(rd_state->prestop_focused_window);
             }
@@ -12123,7 +12124,14 @@ rd_frame(void)
                 kind == RD_CmdKind_StepInto ||
                 kind == RD_CmdKind_StepOver) && targets.count == 0 && processes.count == 0)
             {
-              rd_cmd(RD_CmdKind_RunCommand, .cmd_name = rd_cmd_kind_info_table[RD_CmdKind_AddTarget].string);
+              if(g_cli_mode)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: no targets loaded. use add_target <exe> first.");
+              }
+              else
+              {
+                rd_cmd(RD_CmdKind_RunCommand, .cmd_name = rd_cmd_kind_info_table[RD_CmdKind_AddTarget].string);
+              }
               break;
             }
             
@@ -12132,7 +12140,14 @@ rd_frame(void)
                 kind == RD_CmdKind_StepInto ||
                 kind == RD_CmdKind_StepOver) && processes.count == 0 && !has_active_targets)
             {
-              rd_cmd(RD_CmdKind_RunCommand, .cmd_name = rd_cmd_kind_info_table[kind == RD_CmdKind_Run ? RD_CmdKind_LaunchAndRun : RD_CmdKind_LaunchAndStepInto].string);
+              if(g_cli_mode)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: no enabled targets. use launch_and_run --cfg:<target_id> or enable a target first.");
+              }
+              else
+              {
+                rd_cmd(RD_CmdKind_RunCommand, .cmd_name = rd_cmd_kind_info_table[kind == RD_CmdKind_Run ? RD_CmdKind_LaunchAndRun : RD_CmdKind_LaunchAndStepInto].string);
+              }
               break;
             }
             
@@ -12166,6 +12181,20 @@ rd_frame(void)
               params.targets.v = push_array(scratch.arena, D_Target, params.targets.count);
               params.targets.v[0] = rd_target_from_cfg(scratch.arena, cfg_node_from_id(rd_regs()->cfg));
               d_push_cmd((D_CmdKind)kind, &params);
+              if(g_cli_mode)
+              {
+                switch(kind)
+                {
+                  case RD_CmdKind_Run:              {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: running");}break;
+                  case RD_CmdKind_LaunchAndRun:      {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: launch_and_run");}break;
+                  case RD_CmdKind_LaunchAndStepInto:  {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: launch_and_step_into");}break;
+                  case RD_CmdKind_StepInto:          {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: step_into");}break;
+                  case RD_CmdKind_StepOver:          {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: step_over");}break;
+                  case RD_CmdKind_Halt:              {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: halt");}break;
+                  case RD_CmdKind_Restart:           {str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: restart");}break;
+                  default:{}break;
+                }
+              }
             }
             
             // rjf: try to open tabs, if this is a tab-fastpath-opener
@@ -12451,6 +12480,239 @@ rd_frame(void)
               }
             }
             
+            // list_modules - list all loaded modules
+            else if(str8_match(cmd_kind_name, str8_lit("list_modules"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              CTRL_EntityArray modules = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Module);
+              if(modules.count == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no modules loaded)");
+              }
+              for(U64 i = 0; i < modules.count; i += 1)
+              {
+                CTRL_Entity *m = modules.v[i];
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "[%I64u] 0x%I64x-0x%I64x %S",
+                                i, m->vaddr_range.min, m->vaddr_range.max, m->string);
+              }
+            }
+            
+            // list_registers - show register values for current thread
+            else if(str8_match(cmd_kind_name, str8_lit("list_registers"), StringMatchFlag_CaseInsensitive) ||
+                    str8_match(cmd_kind_name, str8_lit("regs"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              CTRL_Entity *thread = ctrl_entity_from_handle(&d_state->ctrl_entity_store->ctx, rd_base_regs()->thread);
+              if(thread->kind == CTRL_EntityKind_Null)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no thread selected)");
+              }
+              else
+              {
+                Access *access = access_open();
+                CTRL_CallStack call_stack = ctrl_call_stack_from_thread(access, thread->handle, 1, os_now_microseconds()+50000);
+                if(call_stack.frames_count > 0)
+                {
+                  CTRL_CallStackFrame *f = &call_stack.frames[0];
+                  Arch arch = thread->arch;
+                  U64 reg_count = regs_reg_code_count_from_arch(arch);
+                  String8 *reg_names = regs_reg_code_string_table_from_arch(arch);
+                  REGS_Rng *reg_rngs = regs_reg_code_rng_table_from_arch(arch);
+                  for(U64 r = 1; r < reg_count; r += 1)
+                  {
+                    if(reg_names[r].size == 0) { continue; }
+                    REGS_Rng rng = reg_rngs[r];
+                    U64 byte_size = rng.byte_size;
+                    U64 byte_off = rng.byte_off;
+                    if(byte_size == 0 || byte_size > 8) { continue; }
+                    U64 val = 0;
+                    MemoryCopy(&val, (U8 *)f->regs + byte_off, byte_size);
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "%S = 0x%I64x", reg_names[r], val);
+                  }
+                }
+                else
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no frames - is the target stopped?)");
+                }
+                access_close(access);
+              }
+            }
+            
+            // read_memory <addr> [size] - read target process memory
+            else if(str8_match(cmd_kind_name, str8_lit("read_memory"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 addr_str = {0};
+              String8 size_str = {0};
+              if(msg_cmd_line.inputs.first != 0 && msg_cmd_line.inputs.first->next != 0)
+              {
+                addr_str = msg_cmd_line.inputs.first->next->string;
+              }
+              if(msg_cmd_line.inputs.first != 0 && msg_cmd_line.inputs.first->next != 0 && msg_cmd_line.inputs.first->next->next != 0)
+              {
+                size_str = msg_cmd_line.inputs.first->next->next->string;
+              }
+              U64 addr = 0;
+              U64 read_size = 64;
+              if(addr_str.size == 0 || !try_u64_from_str8_c_rules(addr_str, &addr))
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: read_memory <address> [size]");
+              }
+              else
+              {
+                if(size_str.size != 0) { try_u64_from_str8_c_rules(size_str, &read_size); }
+                read_size = Min(read_size, 4096);
+                CTRL_Entity *process = ctrl_entity_from_handle(&d_state->ctrl_entity_store->ctx, rd_base_regs()->process);
+                if(process->kind == CTRL_EntityKind_Null)
+                {
+                  CTRL_Entity *thread = ctrl_entity_from_handle(&d_state->ctrl_entity_store->ctx, rd_base_regs()->thread);
+                  process = ctrl_entity_ancestor_from_kind(thread, CTRL_EntityKind_Process);
+                }
+                if(process->kind == CTRL_EntityKind_Null)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: no active process");
+                }
+                else
+                {
+                  U8 *buf = push_array(scratch.arena, U8, read_size);
+                  B32 is_stale = 0;
+                  B32 ok = ctrl_process_memory_read(process->handle, r1u64(addr, addr + read_size), &is_stale, buf, os_now_microseconds()+50000);
+                  if(!ok)
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: could not read memory at 0x%I64x", addr);
+                  }
+                  else
+                  {
+                    for(U64 off = 0; off < read_size; off += 16)
+                    {
+                      U64 line_len = Min(16, read_size - off);
+                      char hex_buf[128];
+                      int hex_pos = 0;
+                      for(U64 j = 0; j < line_len; j += 1)
+                      {
+                        hex_pos += snprintf(hex_buf + hex_pos, sizeof(hex_buf) - hex_pos, "%02x ", buf[off + j]);
+                      }
+                      char ascii_buf[17];
+                      for(U64 j = 0; j < line_len; j += 1)
+                      {
+                        U8 c = buf[off + j];
+                        ascii_buf[j] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+                      }
+                      ascii_buf[line_len] = 0;
+                      str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                      "0x%I64x  %-48s %s", addr + off, hex_buf, ascii_buf);
+                    }
+                  }
+                }
+              }
+            }
+            
+            // select_thread <tid> - switch active thread
+            else if(str8_match(cmd_kind_name, str8_lit("select_thread"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 tid_str = {0};
+              if(msg_cmd_line.inputs.first != 0 && msg_cmd_line.inputs.first->next != 0)
+              {
+                tid_str = msg_cmd_line.inputs.first->next->string;
+              }
+              U64 tid = 0;
+              if(tid_str.size == 0 || !try_u64_from_str8_c_rules(tid_str, &tid))
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: select_thread <tid>");
+              }
+              else
+              {
+                CTRL_Entity *t = ctrl_thread_from_id(&d_state->ctrl_entity_store->ctx, tid);
+                if(t->kind == CTRL_EntityKind_Null)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: thread %I64u not found", tid);
+                }
+                else
+                {
+                  rd_cmd(RD_CmdKind_SelectThread, .thread = t->handle);
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: selected thread tid=%I64u", tid);
+                }
+              }
+            }
+            
+            // select_frame <idx> - switch active stack frame
+            else if(str8_match(cmd_kind_name, str8_lit("select_frame"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 idx_str = {0};
+              if(msg_cmd_line.inputs.first != 0 && msg_cmd_line.inputs.first->next != 0)
+              {
+                idx_str = msg_cmd_line.inputs.first->next->string;
+              }
+              U64 frame_idx = 0;
+              if(idx_str.size == 0 || !try_u64_from_str8_c_rules(idx_str, &frame_idx))
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: select_frame <index>");
+              }
+              else
+              {
+                rd_base_regs()->unwind_count = frame_idx;
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "ok: selected frame #%I64u", frame_idx);
+              }
+            }
+            
+            // help - list available CLI commands
+            else if(str8_match(cmd_kind_name, str8_lit("help"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "CLI query commands:");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  status              - debugger status overview");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  eval <expr>         - evaluate expression");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_locals         - list local variables");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  bt / backtrace      - show call stack");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_threads        - list all threads");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_modules        - list loaded modules");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  regs                - show register values");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  read_memory <a> [n] - read n bytes at address a");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  select_thread <tid> - switch active thread");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  select_frame <idx>  - switch stack frame");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "Built-in commands (partial list):");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_target <exe>    - add debug target");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  run / step_into / step_over / halt / restart");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  launch_and_run --cfg:<id> / launch_and_step_into --cfg:<id>");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_breakpoint / toggle_breakpoint / list_breakpoints");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  exit                - quit debugger");
+            }
+            
+            // add_function_breakpoint <name> / add_address_breakpoint <expr>
+            // Handled inline so that IPC returns the breakpoint ID synchronously.
+            if(!handled_cli_query &&
+               (str8_match(cmd_kind_name, str8_lit("add_function_breakpoint"), StringMatchFlag_CaseInsensitive) ||
+                str8_match(cmd_kind_name, str8_lit("add_address_breakpoint"), StringMatchFlag_CaseInsensitive)))
+            {
+              handled_cli_query = 1;
+              String8 expr_str = {0};
+              if(msg_cmd_line.inputs.first != 0)
+              {
+                String8List args = {0};
+                for(String8Node *n = msg_cmd_line.inputs.first->next; n != 0; n = n->next)
+                {
+                  str8_list_push(scratch.arena, &args, n->string);
+                }
+                expr_str = str8_list_join(scratch.arena, &args, &(StringJoin){.sep = str8_lit(" ")});
+              }
+              if(expr_str.size == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: %S <name_or_address>", cmd_kind_name);
+              }
+              else
+              {
+                CFG_Node *project = cfg_node_child_from_string(cfg_node_root(), str8_lit("project"));
+                CFG_Node *bp = cfg_node_new(rd_state->cfg, project, str8_lit("breakpoint"));
+                CFG_Node *addr_loc = cfg_node_new(rd_state->cfg, bp, str8_lit("address_location"));
+                cfg_node_new(rd_state->cfg, addr_loc, expr_str);
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "$%I64x", bp->id);
+              }
+            }
+            
             //- rjf: standard command dispatch (existing commands)
             if(!handled_cli_query)
             {
@@ -12493,11 +12755,12 @@ rd_frame(void)
           //- rjf: exiting
           case RD_CmdKind_Exit:
           {
+            
             // rjf: if control processes are live, but this is not force-confirmed, then
-            // get confirmation from user
+            // get confirmation from user (skip in CLI mode - no UI to confirm)
             CTRL_EntityArray processes = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Process);
             UI_Key key = ui_key_from_string(ui_key_zero(), str8_lit("lossy_exit_confirmation"));
-            if(processes.count != 0 && !rd_regs()->force_confirm && !ui_key_match(rd_state->popup_key, key))
+            if(processes.count != 0 && !rd_regs()->force_confirm && !ui_key_match(rd_state->popup_key, key) && !g_cli_mode)
             {
               rd_state->popup_key = key;
               rd_state->popup_active = 1;
@@ -12517,6 +12780,7 @@ rd_frame(void)
             {
               rd_cmd(RD_CmdKind_WriteUserData);
               rd_cmd(RD_CmdKind_WriteProjectData);
+              
               rd_state->quit = 1;
             }
           }break;
@@ -12557,6 +12821,7 @@ rd_frame(void)
           }break;
           case RD_CmdKind_CloseWindow:
           {
+            
             CFG_NodePtrList all_windows = cfg_node_top_level_list_from_string(scratch.arena, str8_lit("window"));
             CFG_Node *wcfg = cfg_node_from_id(rd_regs()->window);
             if(all_windows.count == 1 && all_windows.first->v == wcfg)
@@ -15668,6 +15933,10 @@ rd_frame(void)
           case RD_CmdKind_AddTarget:
           {
             String8 file_path = rd_regs()->file_path;
+            if(g_cli_mode && file_path.size != 0 && !os_file_path_exists(file_path))
+            {
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "warning: file not found: \"%S\"", file_path);
+            }
             CFG_Node *project = cfg_node_child_from_string(cfg_node_root(), str8_lit("project"));
             CFG_Node *target = cfg_node_new(rd_state->cfg, project, str8_lit("target"));
             CFG_Node *exe = cfg_node_new(rd_state->cfg, target, str8_lit("executable"));
@@ -16569,16 +16838,23 @@ rd_frame(void)
           }
         }break;
         case D_EventKind_ProcessEnd:
-        if(rd_state->quit_after_success)
         {
-          CTRL_EntityArray processes = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Process);
-          if(evt->code == 0 && processes.count == 0)
+          if(g_cli_mode)
           {
-            rd_cmd(RD_CmdKind_Exit);
+            str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                            "[event] process_end exit_code=%I64u", evt->code);
           }
-          else if(evt->code != 0)
+          if(rd_state->quit_after_success)
           {
-            rd_state->quit_after_success = 0;
+            CTRL_EntityArray processes = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Process);
+            if(evt->code == 0 && processes.count == 0)
+            {
+              rd_cmd(RD_CmdKind_Exit);
+            }
+            else if(evt->code != 0)
+            {
+              rd_state->quit_after_success = 0;
+            }
           }
         }break;
         case D_EventKind_Stop:
@@ -16610,6 +16886,23 @@ rd_frame(void)
             CTRL_EntityArray threads = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Thread);
             CTRL_Entity *first_available_thread = ctrl_entity_array_first(&threads);
             rd_cmd(RD_CmdKind_SelectThread, .thread = first_available_thread->handle);
+          }
+          
+          // rjf: CLI mode async event notification
+          if(g_cli_mode)
+          {
+            String8 cause_str = str8_lit("unknown");
+            switch(evt->cause)
+            {
+              case D_EventCause_UserBreakpoint: {cause_str = str8_lit("breakpoint");}break;
+              case D_EventCause_Halt:           {cause_str = str8_lit("halt");}break;
+              case D_EventCause_SoftHalt:       {cause_str = str8_lit("soft_halt");}break;
+              default:                          {cause_str = str8_lit("stop");}break;
+            }
+            String8 mod_name = (module->kind != CTRL_EntityKind_Null) ? str8_skip_last_slash(module->string) : str8_lit("???");
+            str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                            "[event] stopped cause=%S tid=%I64u rip=0x%I64x module=%S",
+                            cause_str, thread->id, vaddr, mod_name);
           }
           
           // rjf: increment breakpoint hit counts
@@ -17002,6 +17295,16 @@ rd_frame(void)
       String8 error_log = log.strings[LogMsgKind_UserError];
       String8List error_log_lines = str8_split(scratch.arena, error_log, (U8 *)"\n", 1, 0);
       String8 error_log_string = str8_list_join(scratch.arena, &error_log_lines, &(StringJoin){.sep = str8_lit(" ")});
+      if(g_cli_mode)
+      {
+        for(String8Node *n = error_log_lines.first; n != 0; n = n->next)
+        {
+          if(n->string.size != 0)
+          {
+            str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: %S", n->string);
+          }
+        }
+      }
       for(RD_WindowState *ws = rd_state->first_window_state; ws != &rd_nil_window_state; ws = ws->order_next)
       {
         ws->error_string_size = Min(sizeof(ws->error_buffer), error_log_string.size);
