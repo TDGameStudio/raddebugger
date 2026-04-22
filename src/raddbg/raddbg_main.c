@@ -766,10 +766,10 @@ entry_point(CmdLine *cmd_line)
             SYSTEMTIME st;
             GetLocalTime(&st);
             snprintf(log_path, sizeof(log_path),
-                     "log\\raddbg_cli_%u_%04u%02u%02u_%02u%02u%02u.log",
-                     (U32)GetCurrentProcessId(),
+                     "log\\raddbg_cli_%04u%02u%02u_%02u%02u%02u_%u.log",
                      st.wYear, st.wMonth, st.wDay,
-                     st.wHour, st.wMinute, st.wSecond);
+                     st.wHour, st.wMinute, st.wSecond,
+                     (U32)GetCurrentProcessId());
           }
           cli_log_file = CreateFileA(log_path,
                                      GENERIC_WRITE, FILE_SHARE_READ,
