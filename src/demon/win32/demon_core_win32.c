@@ -1241,6 +1241,18 @@ dmn_ctrl_detach(DMN_CtrlCtx *ctx, DMN_Handle process)
   {
     DMN_W32_Entity *process_entity = dmn_w32_entity_from_handle(process);
     
+    // rjf: continue any pending debug event before detaching.
+    // MSDN requires ContinueDebugEvent before DebugActiveProcessStop;
+    // without it the target may re-raise the last exception (e.g. int3
+    // breakpoint) as an unhandled exception after the debugger detaches.
+    if(dmn_w32_shared->resume_needed)
+    {
+      ContinueDebugEvent(dmn_w32_shared->resume_pid, dmn_w32_shared->resume_tid, DBG_CONTINUE);
+      dmn_w32_shared->resume_needed = 0;
+      dmn_w32_shared->resume_pid = 0;
+      dmn_w32_shared->resume_tid = 0;
+    }
+    
     // rjf: resume threads
     for(DMN_W32_Entity *child = process_entity->first;
         child != &dmn_w32_entity_nil;
@@ -1403,6 +1415,13 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
       //////////////////////////
       //- rjf: write all traps into memory
       //
+      // NOTE(fix): When duplicate traps exist at the same address (e.g. from
+      // both module-level and process-level breakpoint resolution), the second
+      // trap would read back 0xCC (already patched by the first) as its
+      // "original" byte. On restore, the second trap would write 0xCC back,
+      // leaving int3 in the target process memory. We track which (process,
+      // vaddr) pairs have been patched and skip duplicates.
+      //
       U8 *trap_swap_bytes = push_array_no_zero(scratch.arena, U8, ctrls->traps.trap_count);
       ProfScope("write all traps into memory")
       {
@@ -1414,10 +1433,38 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
             DMN_Trap *trap = n->v+n_idx;
             if(trap->flags == 0)
             {
-              trap_swap_bytes[trap_idx] = 0xCC;
-              dmn_process_read(trap->process, r1u64(trap->vaddr, trap->vaddr+1), trap_swap_bytes+trap_idx);
-              U8 int3 = 0xCC;
-              dmn_process_write(trap->process, r1u64(trap->vaddr, trap->vaddr+1), &int3);
+              B32 is_duplicate = 0;
+              {
+                U64 prev_idx = 0;
+                for(DMN_TrapChunkNode *pn = ctrls->traps.first; pn != 0; pn = pn->next)
+                {
+                  for(U64 pn_idx = 0; pn_idx < pn->count; pn_idx += 1, prev_idx += 1)
+                  {
+                    if(prev_idx >= trap_idx) { goto done_dup_check; }
+                    DMN_Trap *prev = pn->v+pn_idx;
+                    if(prev->flags == 0 &&
+                       dmn_handle_match(prev->process, trap->process) &&
+                       prev->vaddr == trap->vaddr)
+                    {
+                      is_duplicate = 1;
+                      goto done_dup_check;
+                    }
+                  }
+                }
+                done_dup_check:;
+              }
+              
+              if(is_duplicate)
+              {
+                trap_swap_bytes[trap_idx] = 0xCC;
+              }
+              else
+              {
+                trap_swap_bytes[trap_idx] = 0xCC;
+                dmn_process_read(trap->process, r1u64(trap->vaddr, trap->vaddr+1), trap_swap_bytes+trap_idx);
+                U8 int3 = 0xCC;
+                dmn_process_write(trap->process, r1u64(trap->vaddr, trap->vaddr+1), &int3);
+              }
             }
           }
         }
