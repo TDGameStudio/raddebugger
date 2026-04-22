@@ -309,6 +309,9 @@
 #include "dbg_engine/dbg_engine_inc.h"
 #include "raddbg/raddbg_inc.h"
 
+//- rjf: CLI mode flag (when set, skip GUI rendering in rd_frame)
+global B32 g_cli_mode = 0;
+
 //- rjf: [c]
 #include "base/base_inc.c"
 #include "x64/x64.c"
@@ -387,7 +390,6 @@ struct IPCInfo
 //~ rjf: Globals
 
 //- rjf: CLI mode flag (when set, skip os_gfx calls like os_send_wakeup_event)
-global B32 g_cli_mode = 0;
 
 //- rjf: IPC resources
 #define IPC_SHARED_MEMORY_BUFFER_SIZE MB(4)

@@ -16628,6 +16628,7 @@ rd_frame(void)
   //////////////////////////////
   //- rjf: update/render all windows
   //
+  if(!g_cli_mode)
   {
     dr_begin_frame(rd_font_from_slot(RD_FontSlot_Icons));
     CFG_NodePtrList windows = cfg_node_top_level_list_from_string(scratch.arena, str8_lit("window"));
@@ -16655,6 +16656,7 @@ rd_frame(void)
   //////////////////////////////
   //- rjf: garbage collect untouched window states
   //
+  if(!g_cli_mode)
   {
     for EachIndex(slot_idx, rd_state->window_state_slots_count)
     {
@@ -16717,7 +16719,7 @@ rd_frame(void)
   //////////////////////////////
   //- rjf: submit rendering to all windows
   //
-  ProfScope("submit rendering to all windows")
+  if(!g_cli_mode) ProfScope("submit rendering to all windows")
   {
     r_begin_frame();
     for(RD_WindowState *w = rd_state->first_window_state; w != &rd_nil_window_state; w = w->order_next)
@@ -16732,7 +16734,7 @@ rd_frame(void)
   //////////////////////////////
   //- rjf: show windows after first frame
   //
-  if(rd_state->frame_depth == 1)
+  if(!g_cli_mode && rd_state->frame_depth == 1)
   {
     CFG_IDList windows_to_show = {0};
     for(RD_WindowState *w = rd_state->first_window_state; w != &rd_nil_window_state; w = w->order_next)
