@@ -939,7 +939,9 @@ entry_point(CmdLine *cmd_line)
                                     "--quit_after_success (or -q)\n"
                                     "This will close the debugger automatically after all processes exit, if they all exited successfully (with code 0), and ran with no interruptions.\n\n"
                                     "--ipc <command>\n"
-                                    "This will launch the debugger in the non-graphical IPC mode, which is used to communicate with another running instance of the debugger. The debugger instance will launch, send the specified command, then immediately terminate. This may be used by editors or other programs to control the debugger.\n\n"));
+                                    "This will launch the debugger in the non-graphical IPC mode, which is used to communicate with another running instance of the debugger. The debugger instance will launch, send the specified command, then immediately terminate. This may be used by editors or other programs to control the debugger.\n\n"
+                                    "--cli\n"
+                                    "Start the debugger in headless CLI mode without any graphical interface. The debugger engine and IPC endpoints are fully operational. Use --ipc from another terminal to send commands. The process PID is printed to stdout on startup.\n\n"));
     }break;
   }
   
