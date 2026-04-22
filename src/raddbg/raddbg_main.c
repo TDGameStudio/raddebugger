@@ -725,13 +725,16 @@ entry_point(CmdLine *cmd_line)
 } while(0)
 #endif
       
-      //- rjf: manual layer initialization (skip GUI layers)
+      //- rjf: full layer initialization (same as Normal mode, so rd_cmd works)
       {
         dmn_init();
         ctrl_init();
+        os_gfx_init();
+        fp_init();
+        r_init(cmd_line);
+        fnt_init();
         d_init();
-        // NOTE(cli): intentionally skip os_gfx_init, fp_init, r_init, fnt_init, rd_init
-        // These are all GUI/rendering layers not needed for headless operation.
+        rd_init(cmd_line);
         ctrl_set_wakeup_hook(wakeup_hook_ctrl);
       }
       
@@ -741,7 +744,6 @@ entry_point(CmdLine *cmd_line)
         cli_printf("[raddbg-cli] pid: %u\n", instance_pid);
         cli_printf("[raddbg-cli] send commands via: raddbg --ipc --pid:%u <command>\n", instance_pid);
       }
-
       
       //- rjf: set up IPC shared memory (same as Normal mode)
       {
@@ -776,44 +778,84 @@ entry_point(CmdLine *cmd_line)
         scratch_end(scratch);
       }
       
-      //- rjf: headless main loop - wait for IPC messages
+      //- rjf: headless main loop - process IPC commands through rd_cmd + rd_frame
       {
         cli_printf("[raddbg-cli] running. press Ctrl+C to exit.\n");
         for(B32 quit = 0; !quit;)
         {
-          //- rjf: check for IPC messages
+          //- rjf: consume IPC messages, dispatch as rd commands (same as Normal mode)
+          B32 ipc_command_frame = 0;
           {
+            Temp ipc_scratch = scratch_begin(0, 0);
+            B32 consumed = 0;
+            String8 msg = {0};
             MutexScope(ipc_s2m_ring_mutex)
             {
               U64 unconsumed_size = ipc_s2m_ring_write_pos - ipc_s2m_ring_read_pos;
               if(unconsumed_size >= sizeof(U64))
               {
-                Temp scratch = scratch_begin(0, 0);
-                String8 msg = {0};
+                consumed = 1;
+                ipc_command_frame = 1;
                 ipc_s2m_ring_read_pos += ring_read_struct(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, &msg.size);
                 msg.size = Min(msg.size, unconsumed_size);
-                msg.str = push_array(scratch.arena, U8, msg.size);
+                msg.str = push_array(ipc_scratch.arena, U8, msg.size);
                 ipc_s2m_ring_read_pos += ring_read(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, msg.str, msg.size);
-                
-                cli_printf("[raddbg-cli] ipc_recv: \"%.*s\"\n", (int)msg.size, msg.str);
-                
-                // write empty response so sender doesn't hang
-                if(ipc_main2sender_shared_memory_base != 0 &&
-                   os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
-                {
-                  IPCInfo *resp_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
-                  resp_info->msg_size = 0;
-                  os_semaphore_drop(ipc_main2sender_signal_semaphore);
-                  os_semaphore_drop(ipc_main2sender_lock_semaphore);
-                }
-                
-                scratch_end(scratch);
               }
             }
-            cond_var_broadcast(ipc_s2m_ring_cv);
+            if(consumed)
+            {
+              cond_var_broadcast(ipc_s2m_ring_cv);
+            }
+            if(msg.size != 0)
+            {
+              cli_printf("[raddbg-cli] ipc_recv: \"%.*s\"\n", (int)msg.size, msg.str);
+              
+              //- rjf: dispatch IPC command through rd_cmd (same path as Normal mode)
+              RD_RegsScope()
+              {
+                rd_cmd(RD_CmdKind_RunExternalDriverTextCommand, .string = msg);
+              }
+            }
+            scratch_end(ipc_scratch);
           }
           
-          //- rjf: sleep briefly to avoid busy-waiting
+          //- rjf: run one frame of the engine (processes commands, ticks ctrl/d layers)
+          rd_frame();
+          
+          //- rjf: gather command outputs & write them back via IPC + print to stdout
+          if(ipc_command_frame)
+          {
+            Temp out_scratch = scratch_begin(0, 0);
+            if(ipc_main2sender_shared_memory_base != 0 &&
+               os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
+            {
+              IPCInfo *ipc_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
+              U8 *buffer = (U8 *)(ipc_info+1);
+              U64 buffer_max = IPC_SHARED_MEMORY_BUFFER_SIZE - sizeof(IPCInfo);
+              StringJoin join = {str8_lit(""), str8_lit("\0"), str8_lit("")};
+              String8 output_msg = str8_list_join(out_scratch.arena, &rd_state->cmd_outputs, &join);
+              ipc_info->msg_size = Min(buffer_max, output_msg.size);
+              MemoryCopy(buffer, output_msg.str, ipc_info->msg_size);
+              os_semaphore_drop(ipc_main2sender_signal_semaphore);
+              os_semaphore_drop(ipc_main2sender_lock_semaphore);
+              
+              // also print output to CLI stdout
+              if(output_msg.size > 0)
+              {
+                cli_printf("[raddbg-cli] output: \"%.*s\"\n", (int)output_msg.size, output_msg.str);
+              }
+            }
+            scratch_end(out_scratch);
+          }
+          
+          //- rjf: auto run (same as Normal mode)
+          if(auto_run)
+          {
+            auto_run = 0;
+            rd_cmd(RD_CmdKind_Run);
+          }
+          
+          //- rjf: sleep briefly to avoid busy-waiting (no gfx event loop)
           os_sleep_milliseconds(16);
         }
       }
