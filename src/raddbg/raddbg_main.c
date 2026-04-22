@@ -473,7 +473,11 @@ entry_point(CmdLine *cmd_line)
   U64 jit_code = 0;
   U64 jit_addr = 0;
   {
-    if(cmd_line_has_flag(cmd_line, str8_lit("ipc")))
+    if(cmd_line_has_flag(cmd_line, str8_lit("cli")))
+    {
+      exec_mode = ExecMode_CLI;
+    }
+    else if(cmd_line_has_flag(cmd_line, str8_lit("ipc")))
     {
       exec_mode = ExecMode_IPCSender;
     }
