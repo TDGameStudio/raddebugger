@@ -373,6 +373,7 @@ typedef enum ExecMode
   ExecMode_IPCSender,
   ExecMode_BinaryUtility,
   ExecMode_Help,
+  ExecMode_CLI,
 }
 ExecMode;
 
@@ -694,6 +695,120 @@ entry_point(CmdLine *cmd_line)
         }
       }
       
+    }break;
+    
+    //- rjf: CLI headless execution (no GUI)
+    case ExecMode_CLI:
+    {
+      //- rjf: attach to parent console for output (GUI subsystem workaround)
+#if OS_WINDOWS
+      HANDLE cli_stdout = INVALID_HANDLE_VALUE;
+      {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        cli_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+      }
+#define cli_printf(fmt, ...) do { \
+  char _buf[1024]; \
+  int _len = snprintf(_buf, sizeof(_buf), fmt, ##__VA_ARGS__); \
+  if(_len > 0 && cli_stdout != INVALID_HANDLE_VALUE) { \
+    DWORD _written; WriteFile(cli_stdout, _buf, (DWORD)_len, &_written, 0); \
+  } \
+} while(0)
+#endif
+      
+      //- rjf: manual layer initialization (skip GUI layers)
+      {
+        dmn_init();
+        ctrl_init();
+        d_init();
+        // NOTE(cli): intentionally skip os_gfx_init, fp_init, r_init, fnt_init, rd_init
+        // These are all GUI/rendering layers not needed for headless operation.
+        ctrl_set_wakeup_hook(wakeup_hook_ctrl);
+      }
+      
+      //- rjf: print PID so external tools know where to send IPC
+      {
+        U32 instance_pid = os_get_process_info()->pid;
+        fprintf(stdout, "[raddbg-cli] pid: %u\n", instance_pid);
+        fprintf(stdout, "[raddbg-cli] send commands via: raddbg --ipc --pid:%u <command>\n", instance_pid);
+        fflush(stdout);
+      }
+      
+      //- rjf: set up IPC shared memory (same as Normal mode)
+      {
+        Temp scratch = scratch_begin(0, 0);
+        U32 instance_pid = os_get_process_info()->pid;
+        
+        String8 ipc_sender2main_shared_memory_name = push_str8f(scratch.arena, "_raddbg_ipc_sender2main_shared_memory_%i_", instance_pid);
+        String8 ipc_sender2main_signal_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_sender2main_signal_semaphore_%i_", instance_pid);
+        String8 ipc_sender2main_lock_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_sender2main_lock_semaphore_%i_", instance_pid);
+        OS_Handle ipc_sender2main_shared_memory = os_shared_memory_alloc(IPC_SHARED_MEMORY_BUFFER_SIZE, ipc_sender2main_shared_memory_name);
+        ipc_sender2main_shared_memory_base = (U8 *)os_shared_memory_view_open(ipc_sender2main_shared_memory, r1u64(0, IPC_SHARED_MEMORY_BUFFER_SIZE));
+        ipc_sender2main_signal_semaphore = semaphore_alloc(0, 1, ipc_sender2main_signal_semaphore_name);
+        ipc_sender2main_lock_semaphore = semaphore_alloc(1, 1, ipc_sender2main_lock_semaphore_name);
+        
+        String8 ipc_main2sender_shared_memory_name = push_str8f(scratch.arena, "_raddbg_ipc_main2sender_shared_memory_%i_", instance_pid);
+        String8 ipc_main2sender_signal_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_main2sender_signal_semaphore_%i_", instance_pid);
+        String8 ipc_main2sender_lock_semaphore_name = push_str8f(scratch.arena, "_raddbg_ipc_main2sender_lock_semaphore_%i_", instance_pid);
+        OS_Handle ipc_main2sender_shared_memory = os_shared_memory_alloc(IPC_SHARED_MEMORY_BUFFER_SIZE, ipc_main2sender_shared_memory_name);
+        ipc_main2sender_shared_memory_base = (U8 *)os_shared_memory_view_open(ipc_main2sender_shared_memory, r1u64(0, IPC_SHARED_MEMORY_BUFFER_SIZE));
+        ipc_main2sender_signal_semaphore = semaphore_alloc(0, 1, ipc_main2sender_signal_semaphore_name);
+        ipc_main2sender_lock_semaphore = semaphore_alloc(1, 1, ipc_main2sender_lock_semaphore_name);
+        
+        ipc_s2m_ring_mutex = mutex_alloc();
+        ipc_s2m_ring_cv = cond_var_alloc();
+        IPCInfo *ipc_info = (IPCInfo *)ipc_sender2main_shared_memory_base;
+        if(ipc_sender2main_shared_memory_base != 0)
+        {
+          MemoryZeroStruct(ipc_info);
+          thread_launch(ipc_signaler_thread__entry_point, 0);
+        }
+        
+        scratch_end(scratch);
+      }
+      
+      //- rjf: headless main loop - wait for IPC messages
+      {
+        fprintf(stdout, "[raddbg-cli] running. press Ctrl+C to exit.\n");
+        fflush(stdout);
+        for(B32 quit = 0; !quit;)
+        {
+          //- rjf: check for IPC messages
+          {
+            MutexScope(ipc_s2m_ring_mutex)
+            {
+              U64 unconsumed_size = ipc_s2m_ring_write_pos - ipc_s2m_ring_read_pos;
+              if(unconsumed_size >= sizeof(U64))
+              {
+                Temp scratch = scratch_begin(0, 0);
+                String8 msg = {0};
+                ipc_s2m_ring_read_pos += ring_read_struct(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, &msg.size);
+                msg.size = Min(msg.size, unconsumed_size);
+                msg.str = push_array(scratch.arena, U8, msg.size);
+                ipc_s2m_ring_read_pos += ring_read(ipc_s2m_ring_buffer, sizeof(ipc_s2m_ring_buffer), ipc_s2m_ring_read_pos, msg.str, msg.size);
+                
+                cli_printf("[raddbg-cli] ipc_recv: \"%.*s\"\n", (int)msg.size, msg.str);
+                
+                // write empty response so sender doesn't hang
+                if(ipc_main2sender_shared_memory_base != 0 &&
+                   os_semaphore_take(ipc_main2sender_lock_semaphore, os_now_microseconds()+5000000))
+                {
+                  IPCInfo *resp_info = (IPCInfo *)ipc_main2sender_shared_memory_base;
+                  resp_info->msg_size = 0;
+                  os_semaphore_drop(ipc_main2sender_signal_semaphore);
+                  os_semaphore_drop(ipc_main2sender_lock_semaphore);
+                }
+                
+                scratch_end(scratch);
+              }
+            }
+            cond_var_broadcast(ipc_s2m_ring_cv);
+          }
+          
+          //- rjf: sleep briefly to avoid busy-waiting
+          os_sleep_milliseconds(16);
+        }
+      }
     }break;
     
     //- rjf: inter-process communication message sender
