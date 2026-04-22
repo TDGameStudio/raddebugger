@@ -386,6 +386,9 @@ struct IPCInfo
 ////////////////////////////////
 //~ rjf: Globals
 
+//- rjf: CLI mode flag (when set, skip os_gfx calls like os_send_wakeup_event)
+global B32 g_cli_mode = 0;
+
 //- rjf: IPC resources
 #define IPC_SHARED_MEMORY_BUFFER_SIZE MB(4)
 StaticAssert(IPC_SHARED_MEMORY_BUFFER_SIZE > sizeof(IPCInfo), ipc_buffer_size_requirement);
@@ -430,7 +433,7 @@ ipc_signaler_thread__entry_point(void *p)
           cond_var_wait(ipc_s2m_ring_cv, ipc_s2m_ring_mutex, max_U64);
         }
         cond_var_broadcast(ipc_s2m_ring_cv);
-        os_send_wakeup_event();
+        if(!g_cli_mode) { os_send_wakeup_event(); }
         ipc_info->msg_size = 0;
         os_semaphore_drop(ipc_sender2main_lock_semaphore);
       }
@@ -443,7 +446,7 @@ ipc_signaler_thread__entry_point(void *p)
 
 internal CTRL_WAKEUP_FUNCTION_DEF(wakeup_hook_ctrl)
 {
-  os_send_wakeup_event();
+  if(!g_cli_mode) { os_send_wakeup_event(); }
 }
 
 ////////////////////////////////
@@ -704,6 +707,8 @@ entry_point(CmdLine *cmd_line)
     //- rjf: CLI headless execution (no GUI)
     case ExecMode_CLI:
     {
+      g_cli_mode = 1;
+      
       //- rjf: attach to parent console for output (GUI subsystem workaround)
 #if OS_WINDOWS
       HANDLE cli_stdout = INVALID_HANDLE_VALUE;
@@ -733,10 +738,10 @@ entry_point(CmdLine *cmd_line)
       //- rjf: print PID so external tools know where to send IPC
       {
         U32 instance_pid = os_get_process_info()->pid;
-        fprintf(stdout, "[raddbg-cli] pid: %u\n", instance_pid);
-        fprintf(stdout, "[raddbg-cli] send commands via: raddbg --ipc --pid:%u <command>\n", instance_pid);
-        fflush(stdout);
+        cli_printf("[raddbg-cli] pid: %u\n", instance_pid);
+        cli_printf("[raddbg-cli] send commands via: raddbg --ipc --pid:%u <command>\n", instance_pid);
       }
+
       
       //- rjf: set up IPC shared memory (same as Normal mode)
       {
@@ -773,8 +778,7 @@ entry_point(CmdLine *cmd_line)
       
       //- rjf: headless main loop - wait for IPC messages
       {
-        fprintf(stdout, "[raddbg-cli] running. press Ctrl+C to exit.\n");
-        fflush(stdout);
+        cli_printf("[raddbg-cli] running. press Ctrl+C to exit.\n");
         for(B32 quit = 0; !quit;)
         {
           //- rjf: check for IPC messages
