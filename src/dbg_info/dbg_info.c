@@ -1586,9 +1586,45 @@ di_match_artifact_create(String8 key, B32 *cancel_signal, B32 *retry_out, U64 *g
             if(num != 0)
             {
               U64 run_idx = (num-1) - Min(index, num-1);
-              lane_matches[lane_idx()].key          = dbgi_key;
-              lane_matches[lane_idx()].section_kind = name_map_section_kinds[name_map_kind_idx];
-              lane_matches[lane_idx()].idx          = run[run_idx];
+              // rjf: each lane has a single match slot shared across all
+              // dbgi_keys it's assigned. Prefer higher-priority section
+              // kinds (lower index in name_map_kinds, e.g. GlobalVariables)
+              // over lower-priority ones (Procedures/Types). Without this,
+              // in UE-sized projects where `GFrameCounter` is a global in
+              // Core.pdb but also appears as a procedure name in another
+              // DLL's PDB, the later procedure match would overwrite the
+              // correct global and produce bogus addresses.
+              B32 take = 0;
+              if(lane_matches[lane_idx()].idx == 0)
+              {
+                take = 1;
+              }
+              else
+              {
+                // Find existing section's priority vs new one
+                int existing_prio = (int)ArrayCount(name_map_kinds);
+                for EachElement(p, name_map_kinds)
+                {
+                  if(name_map_section_kinds[p] == lane_matches[lane_idx()].section_kind)
+                  {
+                    existing_prio = (int)p;
+                    break;
+                  }
+                }
+                if((int)name_map_kind_idx < existing_prio)
+                {
+                  take = 1;
+                }
+              }
+              if(take)
+              {
+                lane_matches[lane_idx()].key          = dbgi_key;
+                lane_matches[lane_idx()].section_kind = name_map_section_kinds[name_map_kind_idx];
+                lane_matches[lane_idx()].idx          = run[run_idx];
+              }
+              // Within a single RDI, once we've hit any kind for this name,
+              // subsequent (lower-priority) kinds can only introduce noise.
+              break;
             }
           }
         }
@@ -1599,18 +1635,58 @@ di_match_artifact_create(String8 key, B32 *cancel_signal, B32 *retry_out, U64 *g
   lane_sync();
   
   //- rjf: pick match
+  //
+  // Priority order:
+  //   1. preferred_key match (respects the caller's module hint) — BUT only
+  //      if that lane's match is in a data-like section (Globals/Thread/
+  //      Constants/Procedures). Prefer any data section over Types.
+  //   2. Otherwise: scan lanes in section-kind priority order, picking the
+  //      first non-empty match with the highest-priority section kind.
+  //
+  // Rationale: in large codebases like UE, `GFrameCounter` exists as a
+  // global variable in Core.pdb but may also appear as a procedure name
+  // (e.g. `GFrameCounter()`) in other PDBs' Procedures table, or as part
+  // of a template-instance name in Types. Without this ordering, name
+  // resolution would accidentally bind to the wrong category, producing
+  // nonsense values for reads or jumping to wrong code locations.
   DI_Match match = {0};
   if(lane_matches != 0)
   {
-    for EachIndex(idx, lane_count())
+    static RDI_SectionKind const section_priority[] =
     {
-      if(lane_matches[idx].idx != 0)
+      RDI_SectionKind_GlobalVariables,
+      RDI_SectionKind_ThreadVariables,
+      RDI_SectionKind_Constants,
+      RDI_SectionKind_Procedures,
+      RDI_SectionKind_TypeNodes,
+    };
+    for EachElement(prio_idx, section_priority)
+    {
+      RDI_SectionKind want = section_priority[prio_idx];
+      DI_Match preferred_hit = {0};
+      DI_Match any_hit = {0};
+      for EachIndex(idx, lane_count())
       {
-        match = lane_matches[idx];
-        if(di_key_match(di_key_zero(), preferred_key) || di_key_match(match.key, preferred_key))
+        if(lane_matches[idx].idx != 0 && lane_matches[idx].section_kind == want)
         {
-          break;
+          if(any_hit.idx == 0) { any_hit = lane_matches[idx]; }
+          if(!di_key_match(di_key_zero(), preferred_key) &&
+             di_key_match(lane_matches[idx].key, preferred_key))
+          {
+            preferred_hit = lane_matches[idx];
+            break;
+          }
         }
+      }
+      if(preferred_hit.idx != 0)
+      {
+        match = preferred_hit;
+        break;
+      }
+      if(any_hit.idx != 0)
+      {
+        match = any_hit;
+        break;
       }
     }
   }
