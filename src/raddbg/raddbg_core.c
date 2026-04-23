@@ -93,6 +93,110 @@ rd_view_ui_rule_from_string(String8 string)
 }
 
 ////////////////////////////////
+//~ rjf: CLI Eval Cache Warmer Implementation
+//
+// See RD_EvalCacheWarmer in raddbg_core.h for design rationale.
+
+internal void
+rd_eval_warmer_reset(void)
+{
+  RD_EvalCacheWarmer *w = &rd_state->eval_warmer;
+  arena_clear(w->arena);
+  w->entries     = push_array(w->arena, RD_WarmEntry, w->entry_cap);
+  w->entry_count = 0;
+}
+
+internal void
+rd_eval_warmer_touch(String8 expression)
+{
+  RD_EvalCacheWarmer *w = &rd_state->eval_warmer;
+  if(w->entry_cap == 0)                              { return; }
+  if(expression.size == 0)                           { return; }
+  if(expression.size > RD_EVAL_WARMER_MAX_EXPR_SIZE) { return; }
+  U64 now_us = os_now_microseconds();
+
+  // rjf: already present -> LRU bump
+  for(U64 i = 0; i < w->entry_count; i += 1)
+  {
+    if(str8_match(w->entries[i].expression, expression, 0))
+    {
+      w->entries[i].last_used_us = now_us;
+      return;
+    }
+  }
+
+  // rjf: insertion slot: free if under capacity, else evict LRU
+  U64 slot_idx = 0;
+  if(w->entry_count < w->entry_cap)
+  {
+    slot_idx = w->entry_count;
+    w->entry_count += 1;
+  }
+  else
+  {
+    U64 oldest_us = w->entries[0].last_used_us;
+    for(U64 i = 1; i < w->entry_count; i += 1)
+    {
+      if(w->entries[i].last_used_us < oldest_us)
+      {
+        oldest_us = w->entries[i].last_used_us;
+        slot_idx  = i;
+      }
+    }
+  }
+  w->entries[slot_idx].expression   = push_str8_copy(w->arena, expression);
+  w->entries[slot_idx].last_used_us = now_us;
+  w->entries[slot_idx].insert_gen   = di_load_gen();
+}
+
+internal void
+rd_eval_warmer_walk(void)
+{
+  // Only active in CLI mode; GUI Watch/Locals already warm the DI cache.
+  if(!g_cli_mode)                        { return; }
+  RD_EvalCacheWarmer *w = &rd_state->eval_warmer;
+  if(w->entry_count == 0)                { return; }
+
+  // rjf: if DI generation changed (module load/unload), stale matches are worse
+  // than silence — reset.
+  U64 cur_gen = di_load_gen();
+  if(cur_gen != w->last_di_gen)
+  {
+    rd_eval_warmer_reset();
+    w->last_di_gen = cur_gen;
+    return;
+  }
+
+  U64 walk_start_us = os_now_microseconds();
+  U64 walk_deadline = walk_start_us + RD_EVAL_WARMER_WALK_BUDGET_US;
+
+  // rjf: evict expired, re-eval fresh ones; compact in place
+  U64 write = 0;
+  for(U64 read = 0; read < w->entry_count; read += 1)
+  {
+    RD_WarmEntry *e = &w->entries[read];
+    U64 age_us = walk_start_us - e->last_used_us;
+    if(age_us > RD_EVAL_WARMER_ENTRY_TTL_US)
+    {
+      // Evict: do not copy forward.
+      continue;
+    }
+    if(write != read)
+    {
+      w->entries[write] = *e;
+    }
+    write += 1;
+
+    // rjf: silently re-evaluate to re-touch artifact cache; result discarded.
+    if(os_now_microseconds() < walk_deadline)
+    {
+      (void)e_eval_from_string(w->entries[write-1].expression);
+    }
+  }
+  w->entry_count = write;
+}
+
+////////////////////////////////
 //~ rjf: Global Cross-Window UI Interaction State Functions
 
 internal B32
@@ -10084,6 +10188,15 @@ rd_init(CmdLine *cmdln)
   rd_state->num_frames_requested = 2;
   rd_state->seconds_until_autosave = 0.5f;
   rd_state->eval_cache = e_cache_alloc();
+
+  // rjf: init CLI eval cache warmer (see RD_EvalCacheWarmer in raddbg_core.h)
+  {
+    rd_state->eval_warmer.arena       = arena_alloc();
+    rd_state->eval_warmer.entry_cap   = RD_EVAL_WARMER_ENTRY_CAP;
+    rd_state->eval_warmer.entries     = push_array(rd_state->eval_warmer.arena, RD_WarmEntry, rd_state->eval_warmer.entry_cap);
+    rd_state->eval_warmer.entry_count = 0;
+    rd_state->eval_warmer.last_di_gen = 0;
+  }
   for(U64 idx = 0; idx < ArrayCount(rd_state->cmds_arenas); idx += 1)
   {
     rd_state->cmds_arenas[idx] = arena_alloc();
@@ -10813,6 +10926,15 @@ rd_frame(void)
       U64 spare_time = (frame_time_target_cap_us - frame_time_history_avg_us) + 4000;
       rd_state->frame_eval_memread_endt_us = os_now_microseconds() + spare_time;
     }
+    // rjf: CLI mode override — there's no UI to keep at 60 Hz and no Memory/
+    // Watch windows to warm the ctrl memory cache. Give evals a bounded but
+    // substantial blocking budget so first-read of a cold address (e.g. a
+    // just-resolved global variable on a freshly-attached UE editor) can
+    // complete instead of silently returning 0.
+    if(g_cli_mode)
+    {
+      rd_state->frame_eval_memread_endt_us = os_now_microseconds() + 500000; // 500 ms
+    }
   }
   
   //////////////////////////////
@@ -11213,9 +11335,38 @@ rd_frame(void)
       ctx->space_gen   = rd_eval_space_gen;
       ctx->space_read  = rd_eval_space_read;
       ctx->space_write = rd_eval_space_write;
+
+      //- rjf: fill evaluation policy (GUI vs CLI)
+      //
+      // Rationale: in GUI, non-blocking (endt_us=0) is correct because Watch/Locals
+      // windows continuously retouch the artifact cache every frame, keeping it warm.
+      // In CLI, no such continuous toucher exists; between IPC commands the artifact
+      // cache is evicted (10s threshold), so the first name-lookup after idle returns
+      // empty and eval fails. Setting bounded blocking deadlines in CLI mode lets the
+      // first eval wait for the async debug-info computation to complete, restoring
+      // parity with GUI on correctness while keeping the GUI hot path non-blocking.
+      {
+        U64 now_us = os_now_microseconds();
+        if(g_cli_mode)
+        {
+          ctx->mode                 = E_EvalMode_Batch;
+          ctx->allow_blocking_loads = 1;
+          ctx->match_endt_us        = now_us + 250000; // 250 ms
+          ctx->rdi_load_endt_us     = now_us + 500000; // 500 ms
+          ctx->bt_endt_us           = now_us + 500000; // 500 ms
+        }
+        else
+        {
+          ctx->mode                 = E_EvalMode_Interactive;
+          ctx->allow_blocking_loads = 0;
+          ctx->match_endt_us        = 0;              // non-blocking (unchanged)
+          ctx->rdi_load_endt_us     = 0;              // non-blocking (unchanged)
+          ctx->bt_endt_us           = now_us + 50000; // preserve prior 50 ms behavior
+        }
+      }
     }
     e_select_base_ctx(eval_base_ctx);
-    
+
     ////////////////////////////
     //- rjf: build extra types & maps
     //
@@ -12018,7 +12169,20 @@ rd_frame(void)
       ctx->cfa               = d_query_cached_cfa_from_thread_unwind(thread, unwind_count);
     }
     e_select_interpret_ctx(interpret_ctx, eval_dbg_infos_primary->rdi, rip_voff);
-    
+
+    ////////////////////////////
+    //- rjf: CLI eval cache warmer — re-touch recently eval'd expressions each
+    // frame so the debug-info artifact cache doesn't expire between IPC
+    // commands. No-op in GUI (Watch/Locals already play this role).
+    //
+    // Placed here (after all eval contexts are fully selected) because
+    // e_eval_from_string descends through e_push_irtree_and_type_from_expr
+    // → e_auto_hook_matches_from_type_key, which dereferences
+    // e_ir_ctx->auto_hook_map. Calling it before e_select_ir_ctx (or worse
+    // with an incompletely-initialized ctx) segfaults on UE-sized targets
+    // where the auto-hook machinery is heavily exercised.
+    rd_eval_warmer_walk();
+
     ////////////////////////////
     //- rjf: evaluate unpacked settings (must be used earlier than this point in the frame,
     // but cannot evaluate before this point, so we need to prep for next frame
@@ -12337,6 +12501,10 @@ rd_frame(void)
                   }
                   String8 val = str8_list_join(rd_state->cmd_output_arena, &val_parts, 0);
                   str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "%S = %S", expr_str, val);
+
+                  // rjf: remember successful expression so the cache warmer
+                  // keeps the DI artifact cache hot for future invocations.
+                  rd_eval_warmer_touch(expr_str);
                 }
               }
             }
@@ -12367,6 +12535,119 @@ rd_frame(void)
                 str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "%S = %S", name, val);
               }
             }
+
+            // list_globals [--filter:<glob>] — list global variables in all loaded modules
+            else if(str8_match(cmd_kind_name, str8_lit("list_globals"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 filter = cmd_line_string(&msg_cmd_line, str8_lit("filter"));
+              U64 total = 0;
+              for EachIndex(dbg_info_idx, e_base_ctx->dbg_infos_count)
+              {
+                E_DbgInfo *dbg_info = &e_base_ctx->dbg_infos[dbg_info_idx];
+                Access *access = access_open();
+                RDI_Parsed *rdi = di_rdi_from_key(access, dbg_info->dbgi_key, 0, e_base_ctx->rdi_load_endt_us);
+                if(rdi != 0)
+                {
+                  RDI_U64 gvars_count = 0;
+                  RDI_Symbol *gvars = rdi_table_from_name(rdi, GlobalVariables, &gvars_count);
+                  // rjf: skip element 0 — RDI reserves it as the nil sentinel
+                  for(RDI_U64 i = 1; i < gvars_count; i += 1)
+                  {
+                    RDI_Symbol *g = &gvars[i];
+                    String8 name = {0};
+                    name.str = rdi_string_from_idx(rdi, g->name_string_idx, &name.size);
+                    if(name.size == 0) { continue; }
+                    if(filter.size != 0)
+                    {
+                      // Treat filter as a case-insensitive substring match.
+                      if(str8_find_needle(name, 0, filter, StringMatchFlag_CaseInsensitive) >= name.size)
+                      {
+                        continue;
+                      }
+                    }
+                    U64 voff = (rdi_kind_from_location(g->location) == RDI_LocationKind_ModuleOff)
+                               ? rdi_voff_from_location(g->location)
+                               : 0;
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "0x%I64x  %S", voff, name);
+                    total += 1;
+                  }
+                }
+                access_close(access);
+              }
+              if(total == 0)
+              {
+                if(filter.size != 0)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no globals match filter \"%S\")", filter);
+                }
+                else
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no globals found - is a target with debug info loaded?)");
+                }
+              }
+            }
+
+            // debug_match <name> — diagnostic: show what di_match_from_string returns
+            else if(str8_match(cmd_kind_name, str8_lit("debug_match"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 name = {0};
+              if(msg_cmd_line.inputs.first != 0 && msg_cmd_line.inputs.first->next != 0)
+              {
+                name = msg_cmd_line.inputs.first->next->string;
+              }
+              if(name.size == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "usage: debug_match <name>");
+              }
+              else
+              {
+                DI_Key preferred = e_base_ctx->primary_dbg_info->dbgi_key;
+                DI_Match m = di_match_from_string(name, 0, preferred, e_base_ctx->match_endt_us);
+                // find which E_DbgInfo it came from
+                U64 dbgi_idx = (U64)-1;
+                for EachIndex(idx, e_base_ctx->dbg_infos_count)
+                {
+                  if(di_key_match(e_base_ctx->dbg_infos[idx].dbgi_key, m.key))
+                  {
+                    dbgi_idx = idx;
+                    break;
+                  }
+                }
+                // section kind names
+                String8 sec_name = str8_lit("?");
+                switch(m.section_kind)
+                {
+                  case RDI_SectionKind_GlobalVariables: sec_name = str8_lit("GlobalVariables"); break;
+                  case RDI_SectionKind_ThreadVariables: sec_name = str8_lit("ThreadVariables"); break;
+                  case RDI_SectionKind_Constants:       sec_name = str8_lit("Constants"); break;
+                  case RDI_SectionKind_Procedures:      sec_name = str8_lit("Procedures"); break;
+                  case RDI_SectionKind_TypeNodes:       sec_name = str8_lit("TypeNodes"); break;
+                  default:                              sec_name = str8_lit("(unset)"); break;
+                }
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "name=%S  preferred_dbgi=0x%I64x:0x%I64x  match.key=0x%I64x:0x%I64x  dbgi_idx=%I64u  section=%S  idx=%u",
+                                name, preferred.u64[0], preferred.u64[1],
+                                m.key.u64[0], m.key.u64[1],
+                                dbgi_idx, sec_name, m.idx);
+                // find which module has this dbgi_num
+                U32 dbg_info_num = (dbgi_idx == (U64)-1) ? 0 : (U32)(dbgi_idx+1);
+                CTRL_EntityArray ctrl_modules = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Module);
+                for(U64 i = 0; i < e_base_ctx->modules_count && i < ctrl_modules.count; i += 1)
+                {
+                  if(e_base_ctx->modules[i].dbg_info_num == dbg_info_num)
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "  -> module[%I64u] 0x%I64x-0x%I64x  %S",
+                                    i,
+                                    e_base_ctx->modules[i].vaddr_range.min,
+                                    e_base_ctx->modules[i].vaddr_range.max,
+                                    ctrl_modules.v[i]->string);
+                  }
+                }
+              }
+            }
             
             // backtrace / bt — show call stack for current thread
             else if(str8_match(cmd_kind_name, str8_lit("backtrace"), StringMatchFlag_CaseInsensitive) ||
@@ -12381,7 +12662,7 @@ rd_frame(void)
               else
               {
                 Access *access = access_open();
-                CTRL_CallStack call_stack = ctrl_call_stack_from_thread(access, thread->handle, 1, os_now_microseconds()+50000);
+                CTRL_CallStack call_stack = ctrl_call_stack_from_thread(access, thread->handle, 1, e_base_ctx->bt_endt_us);
                 CTRL_Entity *process = ctrl_entity_ancestor_from_kind(thread, CTRL_EntityKind_Process);
                 for(U64 i = 0; i < call_stack.frames_count; i += 1)
                 {
@@ -12480,10 +12761,14 @@ rd_frame(void)
               }
             }
             
-            // list_modules - list all loaded modules
+            // list_modules - list all loaded modules (with eval dbg_info binding)
             else if(str8_match(cmd_kind_name, str8_lit("list_modules"), StringMatchFlag_CaseInsensitive))
             {
               handled_cli_query = 1;
+              // Walk ctrl module entities (to get file path names) but
+              // annotate each with its eval-layer dbg_info_num index, so
+              // we can diagnose cases where multiple modules share or lose
+              // their debug-info binding.
               CTRL_EntityArray modules = ctrl_entity_array_from_kind(&d_state->ctrl_entity_store->ctx, CTRL_EntityKind_Module);
               if(modules.count == 0)
               {
@@ -12492,9 +12777,15 @@ rd_frame(void)
               for(U64 i = 0; i < modules.count; i += 1)
               {
                 CTRL_Entity *m = modules.v[i];
+                U32 dbg_info_num = 0;
+                if(i < e_base_ctx->modules_count)
+                {
+                  dbg_info_num = e_base_ctx->modules[i].dbg_info_num;
+                }
                 str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
-                                "[%I64u] 0x%I64x-0x%I64x %S",
-                                i, m->vaddr_range.min, m->vaddr_range.max, m->string);
+                                "[%I64u] 0x%I64x-0x%I64x  dbgi=%u  %S",
+                                i, m->vaddr_range.min, m->vaddr_range.max,
+                                dbg_info_num, m->string);
               }
             }
             
@@ -12511,7 +12802,7 @@ rd_frame(void)
               else
               {
                 Access *access = access_open();
-                CTRL_CallStack call_stack = ctrl_call_stack_from_thread(access, thread->handle, 1, os_now_microseconds()+50000);
+                CTRL_CallStack call_stack = ctrl_call_stack_from_thread(access, thread->handle, 1, e_base_ctx->bt_endt_us);
                 if(call_stack.frames_count > 0)
                 {
                   CTRL_CallStackFrame *f = &call_stack.frames[0];
@@ -12578,7 +12869,12 @@ rd_frame(void)
                 {
                   U8 *buf = push_array(scratch.arena, U8, read_size);
                   B32 is_stale = 0;
-                  B32 ok = ctrl_process_memory_read(process->handle, r1u64(addr, addr + read_size), &is_stale, buf, os_now_microseconds()+50000);
+                  // Use frame-level memread deadline (generous in CLI) rather
+                  // than a hardcoded 50 ms which is far too short for the
+                  // first cold read from a large attached process.
+                  U64 memread_endt_us = rd_state->frame_eval_memread_endt_us;
+                  if(memread_endt_us == 0) { memread_endt_us = os_now_microseconds() + 50000; }
+                  B32 ok = ctrl_process_memory_read(process->handle, r1u64(addr, addr + read_size), &is_stale, buf, memread_endt_us);
                   if(!ok)
                   {
                     str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: could not read memory at 0x%I64x", addr);
@@ -12667,6 +12963,7 @@ rd_frame(void)
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  status              - debugger status overview");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  eval <expr>         - evaluate expression");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_locals         - list local variables");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_globals [--filter:<substr>] - list global variables");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  bt / backtrace      - show call stack");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_threads        - list all threads");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_modules        - list loaded modules");

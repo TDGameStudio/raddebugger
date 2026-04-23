@@ -1055,9 +1055,29 @@ entry_point(CmdLine *cmd_line)
         U64 buffer_max = IPC_SHARED_MEMORY_BUFFER_SIZE - sizeof(IPCInfo);
         String8List parts = {0};
         {
+          // rjf: serialize argv. The receiving side treats the first token as
+          // an exe-name placeholder (skipped by cmd_line_from_string_list), so
+          // we keep a leading sentinel. We also strip the sender's routing
+          // flags (--ipc, --pid:<host_pid>) — but ONLY the leading ones that
+          // precede the actual sub-command. A later `attach --pid:<target>`
+          // is a semantically different use of --pid that must survive.
+          str8_list_push(scratch.arena, &parts, str8_lit("--ipc"));
+          B32 past_routing = 0;
           for EachIndex(idx, cmd_line->argc-1)
           {
-            str8_list_push(scratch.arena, &parts, str8_cstring(cmd_line->argv[idx+1]));
+            String8 arg = str8_cstring(cmd_line->argv[idx+1]);
+            if(!past_routing)
+            {
+              if(str8_match(arg, str8_lit("--ipc"), 0))                                     { continue; }
+              if(str8_match(arg, str8_lit("-ipc"),  0))                                     { continue; }
+              if(arg.size >= 6 && str8_match(str8_prefix(arg, 6), str8_lit("--pid:"), 0))   { continue; }
+              if(arg.size >= 6 && str8_match(str8_prefix(arg, 6), str8_lit("--pid="), 0))   { continue; }
+              if(arg.size >= 5 && str8_match(str8_prefix(arg, 5), str8_lit("-pid:"),  0))   { continue; }
+              if(arg.size >= 5 && str8_match(str8_prefix(arg, 5), str8_lit("-pid="),  0))   { continue; }
+              // rjf: first non-routing token marks the start of the user command.
+              past_routing = 1;
+            }
+            str8_list_push(scratch.arena, &parts, arg);
           }
         }
         StringJoin join = {str8_lit(""), str8_lit(" "), str8_lit("")};

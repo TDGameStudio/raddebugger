@@ -380,6 +380,40 @@ struct RD_AmbiguousPathNode
   String8List paths;
 };
 
+////////////////////////////////
+//~ rjf: CLI Eval Cache Warmer
+//
+// Rationale: in GUI mode, Watch/Locals windows re-evaluate expressions every
+// frame, continuously retouching the debug-info artifact cache so that symbol
+// name lookups stay hot. In CLI mode, between IPC commands nothing touches
+// the artifact cache, so it is evicted after its 10s threshold and the next
+// `eval g_my_global` fails. The warmer maintains a small LRU set of recently
+// successful expressions in CLI mode and silently re-evaluates them each
+// frame, acting as the missing "virtual subscriber".
+
+#define RD_EVAL_WARMER_ENTRY_CAP     64
+#define RD_EVAL_WARMER_ENTRY_TTL_US  8000000    // 8s: must be < 10s DI evict threshold
+#define RD_EVAL_WARMER_MAX_EXPR_SIZE 1024       // ignore pathologically long expressions
+#define RD_EVAL_WARMER_WALK_BUDGET_US 50000     // cap per-frame walker cost at 50 ms
+
+typedef struct RD_WarmEntry RD_WarmEntry;
+struct RD_WarmEntry
+{
+  String8 expression;    // owned by warmer arena
+  U64     last_used_us;  // LRU timestamp
+  U64     insert_gen;    // di_load_gen() at insert time
+};
+
+typedef struct RD_EvalCacheWarmer RD_EvalCacheWarmer;
+struct RD_EvalCacheWarmer
+{
+  Arena        *arena;
+  RD_WarmEntry *entries;
+  U64           entry_cap;
+  U64           entry_count;
+  U64           last_di_gen;
+};
+
 typedef struct RD_State RD_State;
 struct RD_State
 {
@@ -445,6 +479,9 @@ struct RD_State
   
   // rjf: evaluation cache
   E_Cache *eval_cache;
+
+  // rjf: CLI eval cache warmer (keeps DI artifact cache hot between IPC cmds)
+  RD_EvalCacheWarmer eval_warmer;
   
   // rjf: ambiguous path table (constructed from-scratch each frame)
   U64 ambiguous_path_slots_count;
@@ -595,6 +632,13 @@ internal RD_ViewUIRuleMap *rd_view_ui_rule_map_make(Arena *arena, U64 slots_coun
 internal void rd_view_ui_rule_map_insert(Arena *arena, RD_ViewUIRuleMap *map, String8 string, RD_ViewUIFunctionType *ui);
 
 internal RD_ViewUIRule *rd_view_ui_rule_from_string(String8 string);
+
+////////////////////////////////
+//~ rjf: CLI Eval Cache Warmer
+
+internal void rd_eval_warmer_touch(String8 expression);
+internal void rd_eval_warmer_reset(void);
+internal void rd_eval_warmer_walk(void);
 
 ////////////////////////////////
 //~ rjf: Global Cross-Window UI Interaction State Functions
