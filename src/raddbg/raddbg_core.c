@@ -12209,7 +12209,10 @@ rd_frame(void)
       if(rd_state->seconds_until_autosave <= 0.f)
       {
         rd_cmd(RD_CmdKind_WriteUserData);
-        rd_cmd(RD_CmdKind_WriteProjectData);
+        if(!g_cli_mode)
+        {
+          rd_cmd(RD_CmdKind_WriteProjectData);
+        }
         rd_state->seconds_until_autosave = 5.f;
       }
     }
@@ -13233,7 +13236,10 @@ rd_frame(void)
             else
             {
               rd_cmd(RD_CmdKind_WriteUserData);
-              rd_cmd(RD_CmdKind_WriteProjectData);
+              if(!g_cli_mode)
+              {
+                rd_cmd(RD_CmdKind_WriteProjectData);
+              }
               
               rd_state->quit = 1;
             }
@@ -13448,6 +13454,12 @@ rd_frame(void)
             {
               for(CFG_NodePtrNode *n = file_cfg_list.first; n != 0; n = n->next)
               {
+                if(g_cli_mode && !rd_state->cli_load_breakpoints &&
+                   kind == RD_CmdKind_OpenProject &&
+                   str8_match(n->v->string, str8_lit("breakpoint"), 0))
+                {
+                  continue;
+                }
                 cfg_node_insert_child(rd_state->cfg, file_root, file_root->last, n->v);
               }
             }

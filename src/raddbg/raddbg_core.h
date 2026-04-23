@@ -421,6 +421,7 @@ struct RD_State
   Arena *arena;
   B32 quit;
   B32 quit_after_success;
+  B32 cli_load_breakpoints;
   S32 frame_depth;
   U64 frame_eval_memread_endt_us;
   

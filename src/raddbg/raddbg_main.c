@@ -812,11 +812,20 @@ entry_point(CmdLine *cmd_line)
         ctrl_set_wakeup_hook(wakeup_hook_ctrl);
       }
       
+      //- rjf: parse CLI-specific flags
+      rd_state->cli_load_breakpoints = cmd_line_has_flag(cmd_line, str8_lit("load_breakpoints"));
+      
       //- rjf: print PID for external tools
       {
         U32 instance_pid = os_get_process_info()->pid;
         cli_printf("[raddbg-cli] pid: %u\n", instance_pid);
         cli_printf("[raddbg-cli] send commands via: raddbg --ipc --pid:%u <command>\n", instance_pid);
+      }
+      
+      //- rjf: print breakpoint filtering notice
+      if(!rd_state->cli_load_breakpoints)
+      {
+        cli_printf("[cli] project breakpoints filtered (use --load_breakpoints to keep them)\n");
       }
       
       //- rjf: set up IPC shared memory + signaler thread (same as Normal mode)
