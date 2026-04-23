@@ -995,6 +995,53 @@ dmn_w32_inject_thread(HANDLE process, U64 start_address)
 }
 
 ////////////////////////////////
+//~ rjf: Installed Trap Tracking Helpers
+//
+// Used by the detach-safe int3 restoration path. See the note on
+// DMN_W32_InstalledTrap in demon_core_win32.h for rationale.
+
+internal DMN_W32_InstalledTrap *
+dmn_w32_installed_trap_find(DMN_Handle process, U64 vaddr)
+{
+  DMN_W32_InstalledTrap *result = 0;
+  for(DMN_W32_InstalledTrap *t = dmn_w32_shared->first_installed_trap; t != 0; t = t->next)
+  {
+    if(dmn_handle_match(t->process, process) && t->vaddr == vaddr)
+    {
+      result = t;
+      break;
+    }
+  }
+  return result;
+}
+
+internal void
+dmn_w32_installed_trap_insert(DMN_Handle process, U64 vaddr, U8 original_byte)
+{
+  DMN_W32_InstalledTrap *t = dmn_w32_shared->first_free_installed_trap;
+  if(t != 0)
+  {
+    SLLStackPop(dmn_w32_shared->first_free_installed_trap);
+    MemoryZeroStruct(t);
+  }
+  else
+  {
+    t = push_array(dmn_w32_shared->installed_traps_arena, DMN_W32_InstalledTrap, 1);
+  }
+  t->process = process;
+  t->vaddr = vaddr;
+  t->original_byte = original_byte;
+  DLLPushBack(dmn_w32_shared->first_installed_trap, dmn_w32_shared->last_installed_trap, t);
+}
+
+internal void
+dmn_w32_installed_trap_remove(DMN_W32_InstalledTrap *t)
+{
+  DLLRemove(dmn_w32_shared->first_installed_trap, dmn_w32_shared->last_installed_trap, t);
+  SLLStackPush(dmn_w32_shared->first_free_installed_trap, t);
+}
+
+////////////////////////////////
 //~ rjf: @dmn_os_hooks Main Layer Initialization (Implemented Per-OS)
 
 internal void
@@ -1005,6 +1052,7 @@ dmn_init(void)
   dmn_w32_shared->arena = arena;
   dmn_w32_shared->access_mutex = mutex_alloc();
   dmn_w32_shared->detach_arena = arena_alloc();
+  dmn_w32_shared->installed_traps_arena = arena_alloc();
   dmn_w32_shared->entities_arena = arena_alloc(.reserve_size = GB(8), .commit_size = KB(64));
   dmn_w32_shared->entities_base = dmn_w32_entity_alloc(&dmn_w32_entity_nil, DMN_W32_EntityKind_Root, 0);
   dmn_w32_shared->entities_id_hash_slots_count = 4096;
@@ -1240,7 +1288,34 @@ dmn_ctrl_detach(DMN_CtrlCtx *ctx, DMN_Handle process)
   DMN_AccessScope
   {
     DMN_W32_Entity *process_entity = dmn_w32_entity_from_handle(process);
-    
+
+    // rjf: restore all int3s we ever installed into this process.
+    //
+    // Without this, any breakpoint (or module-level trap) still patched
+    // into code will remain as a 0xCC in target memory after we detach.
+    // Since there's no debugger to catch the resulting INT3 exception,
+    // Windows delivers it as an unhandled AV (0xc0000005), terminating
+    // the target. This was the "UE editor crashes on detach" bug.
+    //
+    // We walk our persistent installed-traps list, write back the saved
+    // original byte for every entry belonging to this process, and move
+    // those entries to the free list.
+    {
+      DMN_W32_InstalledTrap *t = dmn_w32_shared->first_installed_trap;
+      while(t != 0)
+      {
+        DMN_W32_InstalledTrap *next = t->next;
+        if(dmn_handle_match(t->process, process))
+        {
+          // Best-effort: ignore write failures. If the page is unmapped
+          // the target is probably already dying, which is fine.
+          dmn_process_write(t->process, r1u64(t->vaddr, t->vaddr+1), &t->original_byte);
+          dmn_w32_installed_trap_remove(t);
+        }
+        t = next;
+      }
+    }
+
     // rjf: continue any pending debug event before detaching.
     // MSDN requires ContinueDebugEvent before DebugActiveProcessStop;
     // without it the target may re-raise the last exception (e.g. int3
@@ -1464,6 +1539,18 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
                 dmn_process_read(trap->process, r1u64(trap->vaddr, trap->vaddr+1), trap_swap_bytes+trap_idx);
                 U8 int3 = 0xCC;
                 dmn_process_write(trap->process, r1u64(trap->vaddr, trap->vaddr+1), &int3);
+                // Track for detach-safe restoration. Only record if we
+                // haven't seen this (process, vaddr) before — preserves
+                // the *earliest* original byte seen across run cycles.
+                // Skip if the byte we just read is already 0xCC, since
+                // that means someone else (or a previous run we failed to
+                // fully undo) has already modified the target; we don't
+                // want to mistakenly "restore" a 0xCC on detach.
+                if(trap_swap_bytes[trap_idx] != 0xCC &&
+                   dmn_w32_installed_trap_find(trap->process, trap->vaddr) == 0)
+                {
+                  dmn_w32_installed_trap_insert(trap->process, trap->vaddr, trap_swap_bytes[trap_idx]);
+                }
               }
             }
           }
@@ -2703,6 +2790,12 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
               if(og_byte != 0xCC)
               {
                 dmn_process_write(trap->process, r1u64(trap->vaddr, trap->vaddr+1), &og_byte);
+                // Drop from persistent tracking — it's restored now.
+                DMN_W32_InstalledTrap *entry = dmn_w32_installed_trap_find(trap->process, trap->vaddr);
+                if(entry != 0)
+                {
+                  dmn_w32_installed_trap_remove(entry);
+                }
               }
             }
           }

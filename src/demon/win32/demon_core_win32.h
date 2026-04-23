@@ -272,15 +272,15 @@ struct DMN_W32_Shared
   // rjf: top-level info
   Arena *arena;
   String8List env_strings;
-  
+
   // rjf: access locking mechanism
   Mutex access_mutex;
   B32 access_run_state;
-  
+
   // rjf: detaching info
   Arena *detach_arena;
   DMN_HandleList detach_processes;
-  
+
   // rjf: entity state
   Arena *entities_arena;
   DMN_W32_Entity *entities_base;
@@ -289,19 +289,43 @@ struct DMN_W32_Shared
   DMN_W32_EntityIDHashSlot *entities_id_hash_slots;
   U64 entities_id_hash_slots_count;
   DMN_W32_EntityIDHashNode *entities_id_hash_node_free;
-  
+
   // rjf: launch state
   B32 new_process_pending;
-  
+
   // rjf: run results
   B32 resume_needed;
   U32 resume_pid;
   U32 resume_tid;
   B32 exception_not_handled;
-  
+
   // rjf: halting info
   DMN_Handle halter_process;
   U32 halter_tid;
+
+  // rjf: installed trap bytes (for correct restoration on detach)
+  //
+  // Tracks every (process, vaddr) we've ever patched with 0xCC along with
+  // the original byte. This is needed because dmn_ctrl_detach must undo all
+  // outstanding int3s — otherwise any remaining 0xCC will fire in the target
+  // after we detach (no debugger to catch it) and crash the target with an
+  // unhandled exception (0xc0000005 / TDR). The existing run/halt path has
+  // its own per-frame swap_bytes buffer, but detach entirely bypasses that
+  // path via DMN_W32_EventGenPath_DetachProcesses.
+  Arena *installed_traps_arena;
+  struct DMN_W32_InstalledTrap *first_installed_trap;
+  struct DMN_W32_InstalledTrap *last_installed_trap;
+  struct DMN_W32_InstalledTrap *first_free_installed_trap;
+};
+
+typedef struct DMN_W32_InstalledTrap DMN_W32_InstalledTrap;
+struct DMN_W32_InstalledTrap
+{
+  DMN_W32_InstalledTrap *next;
+  DMN_W32_InstalledTrap *prev;
+  DMN_Handle process;
+  U64 vaddr;
+  U8 original_byte;
 };
 
 ////////////////////////////////
