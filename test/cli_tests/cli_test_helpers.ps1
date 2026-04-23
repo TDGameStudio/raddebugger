@@ -2,6 +2,7 @@
 
 $script:RaddbgExe = "$PSScriptRoot\..\..\build\raddbg.exe"
 $script:HelloDebugExe = "$PSScriptRoot\..\hello_debug\hello_debug.exe"
+$script:DebugVarsExe = "$PSScriptRoot\..\debug_vars\debug_vars.exe"
 $script:CliPid = $null
 $script:CliProcess = $null
 $script:PassCount = 0
@@ -158,6 +159,38 @@ function Begin-Test {
     param([string]$Name)
     $script:TestName = $Name
     Write-Host "`n  [$Name]" -ForegroundColor Cyan
+}
+
+function Assert-GreaterThan {
+    param([int]$Actual, [int]$Threshold, [string]$Message = "")
+
+    $label = if ($Message) { $Message } else { "$Actual should be > $Threshold" }
+    if ($Actual -gt $Threshold) {
+        Write-Host "    PASS: $label ($Actual > $Threshold)" -ForegroundColor Green
+        $script:PassCount++
+    } else {
+        Write-Host "    FAIL: $label (got $Actual, expected > $Threshold)" -ForegroundColor Red
+        $script:FailCount++
+    }
+}
+
+function Wait-Running {
+    param([int]$MaxWaitMs = 8000, [int]$IntervalMs = 400)
+
+    $elapsed = 0
+    while ($elapsed -lt $MaxWaitMs) {
+        $status = Send-Ipc "status"
+        if ($status -match "running: yes") { return $status }
+        if ($status -match "processes: 0") { return $status }
+        Start-Sleep -Milliseconds $IntervalMs
+        $elapsed += $IntervalMs
+    }
+    return (Send-Ipc "status")
+}
+
+function Kill-Debuggee {
+    Send-Ipc "kill_all" | Out-Null
+    Start-Sleep -Milliseconds 1000
 }
 
 function Write-Summary {
