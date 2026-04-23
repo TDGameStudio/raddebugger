@@ -10,6 +10,11 @@
 #include "generated/raddbg.meta.c"
 
 ////////////////////////////////
+//~ rjf: CLI Mode Flag (default off; set to 1 in raddbg_main.c CLI entry)
+
+global B32 g_cli_mode = 0;
+
+////////////////////////////////
 //~ rjf: Registers Type Functions
 
 internal void

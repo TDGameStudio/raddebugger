@@ -309,8 +309,7 @@
 #include "dbg_engine/dbg_engine_inc.h"
 #include "raddbg/raddbg_inc.h"
 
-//- rjf: CLI mode flag (when set, skip GUI rendering in rd_frame)
-global B32 g_cli_mode = 0;
+//- rjf: CLI quit flag (g_cli_mode is defined in raddbg_core.c)
 global volatile B32 g_cli_quit_requested = 0;
 
 //- rjf: [c]
