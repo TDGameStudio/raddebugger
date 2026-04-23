@@ -12674,12 +12674,100 @@ rd_frame(void)
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  read_memory <a> [n] - read n bytes at address a");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  select_thread <tid> - switch active thread");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  select_frame <idx>  - switch stack frame");
-              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "Built-in commands (partial list):");
-              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_target <exe>    - add debug target");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "Target management:");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_target <exe>         - add debug target");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_targets             - list all configured targets");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  remove_target <$id|all>  - remove target by id or all");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "Execution:");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  run / step_into / step_over / halt / restart");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  launch_and_run --cfg:<id> / launch_and_step_into --cfg:<id>");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_breakpoint / toggle_breakpoint / list_breakpoints");
-              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  exit                - quit debugger");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  exit                     - quit debugger");
+            }
+            
+            // remove_target <$id | all> - remove one or all targets
+            if(!handled_cli_query &&
+               str8_match(cmd_kind_name, str8_lit("remove_target"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 arg = {0};
+              if(msg_cmd_line.inputs.first != 0 && msg_cmd_line.inputs.first->next != 0)
+              {
+                arg = msg_cmd_line.inputs.first->next->string;
+              }
+              if(arg.size == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "error: usage: remove_target <$id | all>");
+              }
+              else if(str8_match(arg, str8_lit("all"), StringMatchFlag_CaseInsensitive))
+              {
+                CFG_Node *project = cfg_node_child_from_string(cfg_node_root(), str8_lit("project"));
+                U64 count = 0;
+                for(CFG_Node *c = project->first, *next = &cfg_nil_node; c != &cfg_nil_node; c = next)
+                {
+                  next = c->next;
+                  if(str8_match(c->string, str8_lit("target"), StringMatchFlag_CaseInsensitive))
+                  {
+                    cfg_node_release(rd_state->cfg, c);
+                    count += 1;
+                  }
+                }
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "ok: removed %I64u target(s)", count);
+              }
+              else
+              {
+                U64 id = 0;
+                String8 id_str = arg;
+                if(id_str.size > 0 && id_str.str[0] == '$') { id_str = str8_skip(id_str, 1); }
+                String8 hex_str = push_str8f(scratch.arena, "0x%S", id_str);
+                if(!try_u64_from_str8_c_rules(hex_str, &id) || id == 0)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                  "error: invalid target id '%S'. use $hex_id from list_targets or 'all'.", arg);
+                }
+                else
+                {
+                  CFG_Node *cfg = cfg_node_from_id(id);
+                  if(cfg == &cfg_nil_node || !str8_match(cfg->string, str8_lit("target"), StringMatchFlag_CaseInsensitive))
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "error: target $%I64x not found", id);
+                  }
+                  else
+                  {
+                    cfg_node_release(rd_state->cfg, cfg);
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                    "ok: removed target $%I64x", id);
+                  }
+                }
+              }
+            }
+            
+            // list_targets - list all configured debug targets
+            if(!handled_cli_query &&
+               str8_match(cmd_kind_name, str8_lit("list_targets"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              CFG_Node *project = cfg_node_child_from_string(cfg_node_root(), str8_lit("project"));
+              U64 count = 0;
+              for(CFG_Node *c = project->first; c != &cfg_nil_node; c = c->next)
+              {
+                if(!str8_match(c->string, str8_lit("target"), StringMatchFlag_CaseInsensitive)) { continue; }
+                CFG_Node *exe_node = cfg_node_child_from_string(c, str8_lit("executable"));
+                CFG_Node *enabled_node = cfg_node_child_from_string(c, str8_lit("enabled"));
+                String8 exe_str = (exe_node->first != &cfg_nil_node) ? exe_node->first->string : str8_lit("(none)");
+                B32 is_disabled = (enabled_node->first != &cfg_nil_node && str8_match(enabled_node->first->string, str8_lit("0"), 0));
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs,
+                                "  target $%I64x: exe=\"%S\" (%s)",
+                                c->id, exe_str, is_disabled ? "disabled" : "enabled");
+                count += 1;
+              }
+              if(count == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "(no targets configured)");
+              }
             }
             
             // add_function_breakpoint <name> / add_address_breakpoint <expr>
