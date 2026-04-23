@@ -1886,7 +1886,7 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
                 }
                 
                 // rjf: find match
-                DI_Match match = di_match_from_string(string, match_disambiguating_idx, e_base_ctx->primary_dbg_info->dbgi_key, 0);
+                DI_Match match = di_match_from_string(string, match_disambiguating_idx, e_base_ctx->primary_dbg_info->dbgi_key, e_base_ctx->match_endt_us);
                 if(match.idx == 0)
                 {
                   String8List namespaceified_strings = {0};
@@ -1916,7 +1916,7 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
                   }
                   for(String8Node *n = namespaceified_strings.first; n != 0; n = n->next)
                   {
-                    match = di_match_from_string(n->string, 0, e_base_ctx->primary_dbg_info->dbgi_key, 0);
+                    match = di_match_from_string(n->string, 0, e_base_ctx->primary_dbg_info->dbgi_key, e_base_ctx->match_endt_us);
                     if(match.idx != 0)
                     {
                       break;
@@ -1925,7 +1925,7 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
                 }
                 
                 // rjf: match -> RDI
-                RDI_Parsed *rdi = di_rdi_from_key(access, match.key, 0, 0);
+                RDI_Parsed *rdi = di_rdi_from_key(access, match.key, 0, e_base_ctx->rdi_load_endt_us);
                 
                 // rjf: find dbg info from rdi
                 E_DbgInfo *dbg_info = &e_dbg_info_nil;
@@ -1939,17 +1939,89 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
                     break;
                   }
                 }
-                
-                // rjf: find module from dbgi key
+
+                // rjf: pre-extract the symbol's voff (if any) so we can
+                // disambiguate modules by whether their vaddr_range actually
+                // contains it.
+                //
+                // Rationale: in large multi-DLL processes like UE5, several
+                // modules can share the same dbgi_key (e.g. when debug info
+                // paths are unresolved). The old logic simply picked the
+                // first module with a matching dbg_info_num, preferring the
+                // primary_module / same-space — which in a single-process
+                // debugger session means it always picked modules[0]
+                // (typically the main exe). If the symbol actually lives in
+                // a different module's virtual range, the resulting address
+                // (module_base + voff) lands outside any loaded page and
+                // memory reads fail silently, producing apparent 0 values
+                // for real symbols like GFrameCounter.
+                U64 symbol_voff = 0;
+                B32 symbol_voff_known = 0;
+                if(match.idx != 0)
+                {
+                  switch(match.section_kind)
+                  {
+                    default:{}break;
+                    case RDI_SectionKind_GlobalVariables:
+                    case RDI_SectionKind_ThreadVariables:
+                    case RDI_SectionKind_Constants:
+                    {
+                      RDI_Symbol *symbol_preview = (RDI_Symbol *)rdi_section_raw_element_from_kind_idx(rdi, match.section_kind, match.idx);
+                      if(rdi_kind_from_location(symbol_preview->location) == RDI_LocationKind_ModuleOff)
+                      {
+                        symbol_voff = rdi_voff_from_location(symbol_preview->location);
+                        symbol_voff_known = 1;
+                      }
+                    }break;
+                    case RDI_SectionKind_Procedures:
+                    {
+                      RDI_Symbol *procedure_preview = (RDI_Symbol *)rdi_section_raw_element_from_kind_idx(rdi, match.section_kind, match.idx);
+                      symbol_voff = rdi_first_voff_from_procedure(rdi, procedure_preview);
+                      symbol_voff_known = (symbol_voff != 0);
+                    }break;
+                  }
+                }
+
+                // rjf: find module from dbgi key, preferring one whose
+                // vaddr_range actually contains the symbol's voff.
                 E_Module *module = &e_module_nil;
                 for EachIndex(idx, e_base_ctx->modules_count)
                 {
                   if(e_base_ctx->modules[idx].dbg_info_num == dbg_info_num)
                   {
-                    module = &e_base_ctx->modules[idx];
-                    if(module == e_base_ctx->primary_module || e_space_match(module->space, e_base_ctx->primary_module->space))
+                    E_Module *candidate = &e_base_ctx->modules[idx];
+                    U64 candidate_size = dim_1u64(candidate->vaddr_range);
+                    if(symbol_voff_known)
                     {
-                      break;
+                      // Prefer the first module whose size accommodates the
+                      // voff. If we later find one that also matches primary,
+                      // still prefer that (preserving original intent).
+                      if(symbol_voff < candidate_size)
+                      {
+                        module = candidate;
+                        if(candidate == e_base_ctx->primary_module ||
+                           e_space_match(candidate->space, e_base_ctx->primary_module->space))
+                        {
+                          break;
+                        }
+                      }
+                      else if(module == &e_module_nil)
+                      {
+                        // Fallback: remember first dbgi-matching module in
+                        // case nothing fits (e.g. stripped or odd RDI),
+                        // but keep searching for a better one.
+                        module = candidate;
+                      }
+                    }
+                    else
+                    {
+                      // No voff available — keep the original behavior.
+                      module = candidate;
+                      if(module == e_base_ctx->primary_module ||
+                         e_space_match(module->space, e_base_ctx->primary_module->space))
+                      {
+                        break;
+                      }
                     }
                   }
                 }
@@ -2083,6 +2155,30 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
             RDI_Parsed *rdi = dbg_info->rdi;
             RDI_Location location = mapped_location;
             E_OpList oplist = e_oplist_from_location(scratch.arena, rdi, location);
+            // rjf: if the symbol's module differs from primary_module, the
+            // interpreter's RDI_EvalOp_ModuleOff handler will add the WRONG
+            // base (primary_module's), because the interpret context only
+            // stores a single module_base pointer. Rewrite the bytecode here
+            // to use an absolute vaddr, which the interpreter treats as-is.
+            //
+            // This matters in large multi-DLL processes (e.g. UE) where a
+            // global like `GFrameCounter` lives in UE4Editor-Core.dll but
+            // the current thread's IP may be in Engine.dll or ntdll.dll.
+            // Without this rewrite, `&GFrameCounter` resolves to
+            //   (wrong_module_base + voff)
+            // which lands outside any loaded page, and value reads silently
+            // return garbage (the machine code bytes of whatever procedure
+            // happens to overlap the invalid address).
+            if(rdi_kind_from_location(location) == RDI_LocationKind_ModuleOff &&
+               module != e_base_ctx->primary_module &&
+               module != &e_module_nil)
+            {
+              U64 voff = rdi_voff_from_location(location);
+              U64 vaddr = module->vaddr_range.min + voff;
+              E_OpList rewritten = {0};
+              e_oplist_push_uconst(scratch.arena, &rewritten, vaddr);
+              oplist = rewritten;
+            }
             mapped_bytecode = e_bytecode_from_oplist(arena, &oplist);
             mapped_bytecode_space = space;
             if(rdi_kind_from_location(location) == RDI_LocationKind_ConstantDataOff)

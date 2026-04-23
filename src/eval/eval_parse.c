@@ -596,11 +596,11 @@ e_leaf_type_key_from_name(String8 name)
   E_TypeKey key = e_leaf_builtin_type_key_from_name(name);
   if(!e_type_key_match(e_type_key_zero(), key))
   {
-    DI_Match match = di_match_from_string(name, 0, e_base_ctx->primary_dbg_info->dbgi_key, 0);
+    DI_Match match = di_match_from_string(name, 0, e_base_ctx->primary_dbg_info->dbgi_key, e_base_ctx->match_endt_us);
     if(match.section_kind == RDI_SectionKind_TypeNodes)
     {
       Access *access = access_open();
-      RDI_Parsed *rdi = di_rdi_from_key(access, match.key, 0, 0);
+      RDI_Parsed *rdi = di_rdi_from_key(access, match.key, 0, e_base_ctx->rdi_load_endt_us);
       for EachIndex(idx, e_base_ctx->dbg_infos_count)
       {
         E_DbgInfo *dbg_info = &e_base_ctx->dbg_infos[idx];

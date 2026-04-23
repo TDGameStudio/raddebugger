@@ -760,6 +760,15 @@ struct E_AutoHookParams
 typedef U64 E_SpaceGenFunction(E_Space space);
 typedef B32 E_SpaceRWFunction(E_Space space, void *out, Rng1U64 offset_range);
 
+//- rjf: evaluation mode (interactive GUI vs. batch CLI)
+
+typedef enum E_EvalMode
+{
+  E_EvalMode_Interactive, // GUI: non-blocking, UI re-renders continuously keep caches hot
+  E_EvalMode_Batch,       // CLI: blocking with bounded deadlines; no background UI to keep caches warm
+}
+E_EvalMode;
+
 //- rjf: base context
 
 typedef struct E_BaseCtx E_BaseCtx;
@@ -772,21 +781,37 @@ struct E_BaseCtx
   E_Space thread_process_space;
   Arch thread_arch;
   U64 thread_unwind_count;
-  
+
   // rjf: debug infos
   E_DbgInfo *dbg_infos;
   U64 dbg_infos_count;
   E_DbgInfo *primary_dbg_info;
-  
+
   // rjf: modules
   E_Module *modules;
   U64 modules_count;
   E_Module *primary_module;
-  
+
   // rjf: space hooks
   E_SpaceGenFunction *space_gen;
   E_SpaceRWFunction *space_read;
   E_SpaceRWFunction *space_write;
+
+  // rjf: evaluation policy (unifies GUI vs CLI behavior)
+  //
+  // Rationale: GUI has Watch/Locals windows that continuously call e_eval_from_string,
+  // keeping the debug-info artifact cache hot. CLI has no such cache-warmer; between
+  // IPC commands the artifact cache is evicted (10s timeout), so first eval after
+  // idle fails. Rather than hardcoding endt_us=0 in eval layer callers, these fields
+  // let the top-level frame loop set per-mode deadlines once per frame.
+  //
+  // GUI defaults: all 0 / Interactive => bit-identical to the prior behavior.
+  // CLI defaults: non-zero absolute deadlines => blocking with bounded wait.
+  E_EvalMode mode;
+  B32 allow_blocking_loads;
+  U64 match_endt_us;     // absolute deadline for di_match_from_string
+  U64 rdi_load_endt_us;  // absolute deadline for di_rdi_from_key
+  U64 bt_endt_us;        // absolute deadline for ctrl_call_stack_from_thread
 };
 
 //- rjf: ir generation context
