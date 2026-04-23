@@ -67,7 +67,12 @@ Send-Ipc "exit"
 
 ## Command Reference
 
-### Query Commands (synchronous response)
+All commands below can be sent via `--ipc`. Commands marked **(custom)** are
+CLI-specific handlers with structured output. The rest are built-in commands
+from `rd_cmd_kind_info_table` (100 IPC-documented commands total in
+`src/raddbg/generated/raddbg.meta.c`).
+
+### Query Commands (custom CLI handlers)
 
 | Command | Description |
 |---------|-------------|
@@ -88,34 +93,115 @@ Send-Ipc "exit"
 | Command | Description |
 |---------|-------------|
 | `add_target <exe>` | Add debug target, returns `$<hex-id>` |
-| `list_targets` | Show all targets with ID, exe, enabled state |
-| `remove_target <$id\|all>` | Remove one target by hex ID or all |
+| `list_targets` | **(custom)** Show all targets with ID, exe, enabled state |
+| `remove_target <$id\|all>` | **(custom)** Remove one target by hex ID or all |
+| `select_target --cfg:<id>` | Select an active target |
+| `enable_target --cfg:<id>` | Enable a target |
+| `disable_target --cfg:<id>` | Disable a target |
 
 ### Breakpoints
 
 | Command | Description |
 |---------|-------------|
-| `add_function_breakpoint <name>` | Set breakpoint on function, returns `$<bp-id>` |
-| `add_address_breakpoint <expr>` | Set breakpoint on address expression |
-| `list_breakpoints` | Show all breakpoints |
-| `toggle_breakpoint --cfg:<id>` | Enable/disable a breakpoint |
+| `add_function_breakpoint <name>` | **(custom)** Set breakpoint on function, returns `$<bp-id>` |
+| `add_address_breakpoint <expr>` | **(custom)** Set breakpoint on address expression |
+| `add_breakpoint` | Place breakpoint at file:line, address, or symbol |
+| `toggle_breakpoint` | Place or remove breakpoint at a location |
+| `enable_breakpoint --cfg:<id>` | Enable a breakpoint |
+| `disable_breakpoint --cfg:<id>` | Disable a breakpoint |
+| `clear_breakpoints` | Remove all breakpoints |
+| `list_breakpoints` | List all breakpoints |
+| `add_watch_pin` | Place a watch pin at a location |
 
 ### Execution Control
 
 | Command | Description |
 |---------|-------------|
-| `run` | Resume execution |
-| `halt` | Break into a running process |
-| `step_into` | Step into next call |
-| `step_over` | Step over current line |
+| `run` | Run all targets (starts if not yet started) |
+| `continue` | Continue executing all attached processes |
+| `halt` | Halt all attached processes |
+| `step_into` | Step into (source line or instruction) |
+| `step_over` | Step over (source line or instruction) |
 | `step_out` | Step out of current function |
-| `restart` | Kill and relaunch the target |
-| `kill_all` | Terminate all debugged processes |
+| `step_into_inst` | Step into at instruction level |
+| `step_over_inst` | Step over at instruction level |
+| `step_into_line` | Step into at source line level |
+| `step_over_line` | Step over at source line level |
+| `run_to_line` | Run until a particular source line |
+| `set_thread_ip <addr>` | Set thread instruction pointer to address |
+| `set_next_statement` | Set thread IP to cursor position |
+| `restart` | Kill all, then relaunch active targets |
+| `kill --process:<id>` | Kill a specific attached process |
+| `kill_all` | Kill all attached processes |
 | `launch_and_run --cfg:<id>` | Launch target and run |
 | `launch_and_step_into --cfg:<id>` | Launch target and break at entry |
-| `attach --pid:<pid>` | Attach to running process |
-| `detach` | Detach from process |
+| `attach --pid:<pid>` | Attach to running process on local machine |
+| `detach --process:<id>` | Detach from attached process |
 | `exit` | Quit the CLI debugger |
+
+### Thread / Process Control
+
+| Command | Description |
+|---------|-------------|
+| `select_thread` | Select a thread |
+| `select_unwind <n>` | Select unwind frame number |
+| `up_one_frame` | Select call stack frame above current |
+| `down_one_frame` | Select call stack frame below current |
+| `freeze_thread` | Freeze (suspend) a thread |
+| `thaw_thread` | Thaw (resume) a thread |
+| `freeze_process` | Freeze a process |
+| `thaw_process` | Thaw a process |
+| `freeze_machine` | Freeze a machine |
+| `thaw_machine` | Thaw a machine |
+| `freeze_local_machine` | Freeze the local machine |
+| `thaw_local_machine` | Thaw the local machine |
+
+### Navigation & Search
+
+| Command | Description |
+|---------|-------------|
+| `goto_name <symbol>` | Search for symbol/file in debug info, jump to it |
+| `goto_address <addr>` | Jump to address in memory/disassembly view |
+| `goto_line <n>` | Jump to line number in current file |
+| `find_thread` | Jump to a thread in source/disassembly |
+| `find_selected_thread` | Jump to selected thread |
+| `find_code_location` | Find source location by file/line/column |
+| `go_to_disassembly` | Go to disassembly for a source line |
+| `go_to_source` | Go to source for a disassembly line |
+
+### Debug Info & Project
+
+| Command | Description |
+|---------|-------------|
+| `load_debug_info` | Load a debug info file |
+| `unload_debug_info` | Unload a debug info file |
+| `open_user` | Open a user settings file |
+| `open_project` | Open a project file |
+| `save_user` | Save user settings to file |
+| `save_project` | Save project data to file |
+| `write_user_data` | Write user data to active user file |
+| `write_project_data` | Write project data to active project file |
+| `set_current_path <path>` | Set debugger's current working path |
+| `open <file>` | Open a file |
+| `clear_output` | Clear all output |
+| `log_marker` | Log a marker in the application log |
+
+### Watch Expressions
+
+| Command | Description |
+|---------|-------------|
+| `toggle_watch_expr` | Add/remove expression in watch view |
+| `toggle_watch_expr_at_cursor` | Add/remove watch for text at cursor |
+| `toggle_watch_expr_at_mouse` | Add/remove watch for text at mouse |
+
+### Misc / System
+
+| Command | Description |
+|---------|-------------|
+| `register_as_jit_debugger` | Register raddbg as OS JIT debugger |
+| `open_event_buffer` | Open event buffer for external processing |
+| `close_event_buffer` | Close an event buffer |
+| `run_command <name>` | Run a named command from the palette |
 
 ### Async Events
 
