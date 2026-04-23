@@ -12514,6 +12514,69 @@ rd_frame(void)
               }
             }
             
+            // set <var> <value> — write a new value into a variable in the target process
+            else if(str8_match(cmd_kind_name, str8_lit("set"), StringMatchFlag_CaseInsensitive))
+            {
+              handled_cli_query = 1;
+              String8 var_name  = {0};
+              String8 new_value = {0};
+              {
+                String8Node *first_arg = msg_cmd_line.inputs.first ? msg_cmd_line.inputs.first->next : 0;
+                if(first_arg != 0) { var_name = first_arg->string; }
+                if(first_arg != 0 && first_arg->next != 0)
+                {
+                  // Skip optional '=' token between var and value
+                  String8Node *val_start = first_arg->next;
+                  if(str8_match(val_start->string, str8_lit("="), 0) && val_start->next != 0)
+                  {
+                    val_start = val_start->next;
+                  }
+                  String8List val_parts = {0};
+                  for(String8Node *n = val_start; n != 0; n = n->next)
+                  {
+                    str8_list_push(scratch.arena, &val_parts, n->string);
+                  }
+                  new_value = str8_list_join(scratch.arena, &val_parts, &(StringJoin){.sep = str8_lit(" ")});
+                }
+              }
+              if(var_name.size == 0 || new_value.size == 0)
+              {
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: set <variable> <value>  (e.g. set g_counter 999)");
+              }
+              else
+              {
+                E_Eval dst_eval = e_eval_from_string(var_name);
+                if(dst_eval.msgs.max_kind >= E_MsgKind_MalformedInput)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: could not resolve \"%S\"", var_name);
+                }
+                else if(dst_eval.irtree.mode != E_Mode_Offset)
+                {
+                  str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: \"%S\" is not an assignable l-value", var_name);
+                }
+                else
+                {
+                  B32 ok = rd_commit_eval_value_string(dst_eval, new_value);
+                  if(ok)
+                  {
+                    // Read back the value to confirm
+                    E_Eval verify = e_eval_from_string(var_name);
+                    EV_StringParams p = {0};
+                    p.radix = 10;
+                    p.limit_strings = 1;
+                    p.limit_strings_size = 256;
+                    String8 val = ev_string_from_simple_typed_eval(scratch.arena, &p, e_value_eval_from_eval(verify));
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "%S = %S (set ok)", var_name, val);
+                    rd_eval_warmer_touch(var_name);
+                  }
+                  else
+                  {
+                    str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: failed to write value to \"%S\"", var_name);
+                  }
+                }
+              }
+            }
+            
             // list_locals — list all local variables at current frame
             else if(str8_match(cmd_kind_name, str8_lit("list_locals"), StringMatchFlag_CaseInsensitive))
             {
@@ -12967,6 +13030,7 @@ rd_frame(void)
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "CLI query commands:");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  status              - debugger status overview");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  eval <expr>         - evaluate expression");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  set <var> <value>   - write value to variable");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_locals         - list local variables");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  list_globals [--filter:<substr>] - list global variables");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  bt / backtrace      - show call stack");

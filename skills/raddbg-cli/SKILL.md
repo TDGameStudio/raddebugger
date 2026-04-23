@@ -78,6 +78,7 @@ from `rd_cmd_kind_info_table` (100 IPC-documented commands total in
 |---------|-------------|
 | `status` | Process count, running state, target list |
 | `eval <expr>` | Evaluate expression at current thread/frame |
+| `set <var> <value>` | Write value to variable in target process (e.g. `set g_counter 999`) |
 | `list_locals` | Local variables in current frame |
 | `bt` / `backtrace` | Call stack of current thread |
 | `list_threads` | All threads with TID and name |
