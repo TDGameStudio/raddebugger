@@ -13050,7 +13050,9 @@ rd_frame(void)
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "Execution:");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  run / step_into / step_over / halt / restart");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  launch_and_run --cfg:<id> / launch_and_step_into --cfg:<id>");
-              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_breakpoint / toggle_breakpoint / list_breakpoints");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_function_breakpoint <name> [--condition:<expr>]");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_address_breakpoint <addr> [--condition:<expr>]");
+              str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  add_breakpoint / toggle_breakpoint / list_breakpoints / clear_breakpoints");
               str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "  exit                     - quit debugger");
             }
             
@@ -13139,7 +13141,8 @@ rd_frame(void)
               }
             }
             
-            // add_function_breakpoint <name> / add_address_breakpoint <expr>
+            // add_function_breakpoint <name> [--condition:<expr>]
+            // add_address_breakpoint <expr> [--condition:<expr>]
             // Handled inline so that IPC returns the breakpoint ID synchronously.
             if(!handled_cli_query &&
                (str8_match(cmd_kind_name, str8_lit("add_function_breakpoint"), StringMatchFlag_CaseInsensitive) ||
@@ -13156,9 +13159,10 @@ rd_frame(void)
                 }
                 expr_str = str8_list_join(scratch.arena, &args, &(StringJoin){.sep = str8_lit(" ")});
               }
+              String8 condition_str = cmd_line_string(&msg_cmd_line, str8_lit("condition"));
               if(expr_str.size == 0)
               {
-                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: %S <name_or_address>", cmd_kind_name);
+                str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "error: usage: %S <name_or_address> [--condition:<expr>]", cmd_kind_name);
               }
               else
               {
@@ -13166,6 +13170,11 @@ rd_frame(void)
                 CFG_Node *bp = cfg_node_new(rd_state->cfg, project, str8_lit("breakpoint"));
                 CFG_Node *addr_loc = cfg_node_new(rd_state->cfg, bp, str8_lit("address_location"));
                 cfg_node_new(rd_state->cfg, addr_loc, expr_str);
+                if(condition_str.size != 0)
+                {
+                  CFG_Node *cnd = cfg_node_new(rd_state->cfg, bp, str8_lit("condition"));
+                  cfg_node_new(rd_state->cfg, cnd, condition_str);
+                }
                 str8_list_pushf(rd_state->cmd_output_arena, &rd_state->cmd_outputs, "$%I64x", bp->id);
               }
             }
